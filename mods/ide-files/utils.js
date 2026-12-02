@@ -26,6 +26,7 @@ const IMAGE_EXTENSIONS = new Set([
   "svg", "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp",
   "ico", "tif", "tiff", "avif", "apng", "pnm", "pbm", "pgm", "ppm",
   "pam", "tga", "dds", "qoi", "hdr", "exr", "ff", "heic", "heif", "psd", "svgz",
+  "dib", "cur", "icns", "jxl", "jp2", "j2k", "jpf",
 ]);
 
 export function imageFileType(path) {
