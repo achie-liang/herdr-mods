@@ -1,5 +1,6 @@
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, EditorState, Input, TextView, HoverCard, Avatar, AvatarImage, AvatarFallback } from "gpui-base";
+import { loadImagePreview, imagePreviewMethods } from "./image-preview.js";
+import { v_flex, h_flex, EditorState, Input, TextView, HoverCard } from "gpui-base";
 import { exec, readTextFile, writeTextFile, theme, settings, notify, window } from "herdr";
 import { getFileIcon, ICON_PREFIX } from "./icons.js";
 import {
@@ -976,6 +977,8 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
     this.file = path;
     this.imagePreview = Boolean(imageFileType(path));
     this.fileImagePath = null;
+    this.imageInfo = null;
+    this.imageZoom = null;
     this.imageError = null;
     this.diskText = null;
     this.fileTruncated = false;
@@ -1044,11 +1047,21 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       this.findFocused = false;
       this.diffView = false;
       this.imagePreview = imageType !== "svg" || (!jumpOpts?.query && jumpOpts?.lineNo == null);
-      // Never resolve a remote path against this machine.
-      if (on) {
-        this.imageError = "Image preview is not available for remote workspaces";
-      } else if (root) {
-        this.fileImagePath = `${root}/${path}`;
+      // Remote bytes are copied before local decoding; paths stay on their source machine.
+      if (root) {
+        cx.spawn(async cx => {
+          try {
+            const info = await loadImagePreview(`${root}/${path}`, on, () => this.fileLoadSeq === loadSeq);
+            if (this.fileLoadSeq !== loadSeq) return;
+            this.imageInfo = info;
+            this.fileImagePath = info.asset;
+          } catch (error) {
+            if (this.fileLoadSeq !== loadSeq) return;
+            this.imageError = String(error?.message || error);
+          } finally {
+            cx.notify();
+          }
+        });
       } else {
         this.imageError = "Workspace folder is unavailable";
       }
@@ -3075,25 +3088,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
   },
 
   renderImagePreview(t) {
-    const fallback = AvatarFallback.new()
-      .size_full().flex().items_center().justify_center().p(24)
-      .text_color(t.dim).text_size(12)
-      .child(this.imageError || "Cannot preview this image · unsupported format, missing or unreadable file");
-    return v_flex()
-      .id("files-image-preview").flex_1().min_w(0).min_h(0).h_full()
-      .child(
-        Avatar.new().id("files-image-canvas")
-          .flex_1().min_w(0).min_h(0).w_full().overflow_hidden().bg(t.raised)
-          .when(Boolean(this.fileImagePath), el =>
-            el.image(AvatarImage.new(this.fileImagePath).size_full()),
-          )
-          .fallback(fallback),
-      )
-      .child(
-        div().h(28).flex_none().px(12).flex().items_center()
-          .text_size(11).text_color(t.dim)
-          .child(`${imageFileType(this.file)?.toUpperCase() || "Image"} · Read-only preview`),
-      );
+    return imagePreviewMethods.renderImagePreview.call(this, t);
   },
 
   renderFilePreviewPane(t, cx) {

@@ -132,6 +132,9 @@ export default class IdeFiles extends View {
     this.mdPreview = true;
     this.imagePreview = false;
     this.fileImagePath = null;
+    this.imageInfo = null;
+    this.imageViewport = null;
+    this.imageZoom = null;
     this.imageError = null;
     this.fileLoadSeq = 0;
     this.mdSelection = null;
