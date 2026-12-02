@@ -130,6 +130,10 @@ export default class IdeFiles extends View {
     this.lines = [];
     this.rawText = "";
     this.mdPreview = true;
+    this.imagePreview = false;
+    this.fileImagePath = null;
+    this.imageError = null;
+    this.fileLoadSeq = 0;
     this.mdSelection = null;
     this.lastMdSelection = null;
     this.lineScroll = 0;

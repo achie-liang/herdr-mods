@@ -20,6 +20,19 @@ export const RIGHT_SIDEBAR_WIDTH = 260;
 export const SEARCH_SIDEBAR_WIDTH = 260;
 export const SPLIT_PREVIEW_WIDTH = 720;
 
+// Route common image extensions to the host decoder; unsupported/corrupt files
+// get a fallback rather than being opened (or saved) as binary text.
+const IMAGE_EXTENSIONS = new Set([
+  "svg", "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp",
+  "ico", "tif", "tiff", "avif", "apng", "pnm", "pbm", "pgm", "ppm",
+  "pam", "tga", "dds", "qoi", "hdr", "exr", "ff", "heic", "heif", "psd", "svgz",
+]);
+
+export function imageFileType(path) {
+  const ext = /\.([^./\\]+)$/.exec(path || "")?.[1]?.toLowerCase();
+  return IMAGE_EXTENSIONS.has(ext) ? ext : null;
+}
+
 export function isMarkdownFile(path) {
   if (!path) return false;
   const lower = path.toLowerCase();

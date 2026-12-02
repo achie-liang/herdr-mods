@@ -1,5 +1,5 @@
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, EditorState, Input, TextView, HoverCard } from "gpui-base";
+import { v_flex, h_flex, EditorState, Input, TextView, HoverCard, Avatar, AvatarImage, AvatarFallback } from "gpui-base";
 import { exec, readTextFile, writeTextFile, theme, settings, notify, window } from "herdr";
 import { getFileIcon, ICON_PREFIX } from "./icons.js";
 import {
@@ -7,6 +7,7 @@ import {
   LINE_H,
   GIT_COLOR,
   isMarkdownFile,
+  imageFileType,
   buildSearchRegExp,
   formatRef,
   formatSelectionRef,
@@ -207,8 +208,18 @@ function computeSimpleMemoryDiff(oldText, newText) {
 }
 
 export const previewMethods = {
+  isImagePreviewActive() {
+    return Boolean(imageFileType(this.file) && this.imagePreview);
+  },
+
+  isBinaryImage() {
+    const type = imageFileType(this.file);
+    return Boolean(type && type !== "svg");
+  },
+
   openFileFind(cx, initialQuery) {
-    if (!this.file) return;
+    if (!this.file || this.isBinaryImage()) return;
+    this.imagePreview = false;
     this.findOpen = true;
     this.rawEditor = false;
     this.mdPreview = false;
@@ -230,7 +241,8 @@ export const previewMethods = {
   },
 
   enterEditMode(lineNo, col, cx) {
-    if (!this.file || this.fileTruncated || !this.lines.length) return;
+    if (!this.file || this.isBinaryImage() || this.fileTruncated || !this.lines.length) return;
+    this.imagePreview = false;
     const ln = Math.max(1, Math.min(this.lines.length, lineNo || 1));
     const lineText = this.lines[ln - 1] ?? "";
     const targetCol = Math.max(0, Math.min(lineText.length, col ?? 0));
@@ -363,7 +375,7 @@ export const previewMethods = {
   },
 
   async saveCurrentFile(cx, silent = false) {
-    if (!this.file || !this.root || this.fileTruncated) return;
+    if (!this.file || !this.root || this.isBinaryImage() || this.isImagePreviewActive() || this.diskText == null || this.fileTruncated) return;
     const path = this.file;
     const root = this.root;
     let nextVal = this.rawText;
@@ -482,7 +494,7 @@ export const previewMethods = {
   },
 
   loadGitBlame(path, cx) {
-    if (!path || !this.root) return;
+    if (!path || !this.root || this.isBinaryImage() || this.isImagePreviewActive()) return;
     const root = this.root;
     const on = this.on;
     const slash = path.lastIndexOf("/");
@@ -653,7 +665,7 @@ export const previewMethods = {
   },
 
   loadFileDiff(path, cx) {
-    if (!path || !this.root) return;
+    if (!path || !this.root || this.isBinaryImage() || this.isImagePreviewActive()) return;
     const root = this.root;
     const on = this.on;
     const slash = path.lastIndexOf("/");
@@ -960,7 +972,13 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       this.code?.release();
     } catch {}
     this.code = null;
+    const loadSeq = this.fileLoadSeq = (this.fileLoadSeq || 0) + 1;
     this.file = path;
+    this.imagePreview = Boolean(imageFileType(path));
+    this.fileImagePath = null;
+    this.imageError = null;
+    this.diskText = null;
+    this.fileTruncated = false;
     this.rawText = "";
     this.fileError = null;
     this.fileDirty = false;
@@ -1020,10 +1038,30 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
         ? `${this.baseRoot}/${this.selectedFeature}`
         : this.baseRoot);
     const on = this.on;
+    const imageType = imageFileType(path);
+    if (imageType) {
+      this.findOpen = false;
+      this.findFocused = false;
+      this.diffView = false;
+      this.imagePreview = imageType !== "svg" || (!jumpOpts?.query && jumpOpts?.lineNo == null);
+      // Never resolve a remote path against this machine.
+      if (on) {
+        this.imageError = "Image preview is not available for remote workspaces";
+      } else if (root) {
+        this.fileImagePath = `${root}/${path}`;
+      } else {
+        this.imageError = "Workspace folder is unavailable";
+      }
+      if (imageType !== "svg") {
+        this.persistFolders();
+        cx.notify();
+        return;
+      }
+    }
     cx.spawn(async cx => {
       try {
         const text = await readTextFile(`${root}/${path}`, { on });
-        if (this.file !== path) return;
+        if (this.file !== path || this.fileLoadSeq !== loadSeq) return;
         if (text === null) {
           this.fileError = "This file is no longer available";
           return;
@@ -1113,7 +1151,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
           this.loadFileDiff(path, cx);
         }
       } catch {
-        if (this.file === path) {
+        if (this.file === path && this.fileLoadSeq === loadSeq) {
           this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
         }
       } finally {
@@ -2614,7 +2652,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       );
   },
 
-  renderMoreMenuToggleRow(t, id, label, checked, onToggle) {
+  renderMoreMenuToggleRow(t, id, label, checked, onToggle, enabled = !this.isImagePreviewActive() && !this.isBinaryImage()) {
     return h_flex()
       .id(id)
       .h(28)
@@ -2628,8 +2666,9 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       .hover(s => s.bg(t.hover))
       .on_click((e, cx) => {
         cx.stop_propagation();
-        onToggle(e, cx);
+        if (enabled) onToggle(e, cx);
       })
+      .when(!enabled, el => el.opacity(0.45).cursor_default())
       .child(div().text_size(12.5).child(label))
       .child(
         div()
@@ -2686,7 +2725,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
               "more-save-file",
               "Save File",
               "⌘S",
-              Boolean(this.file && !this.fileTruncated),
+              Boolean(this.file && !this.isImagePreviewActive() && !this.isBinaryImage() && this.diskText != null && !this.fileTruncated),
               (_e, cx) => this.saveCurrentFile(cx),
             ),
           )
@@ -2741,6 +2780,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                 }
                 cx.notify();
               },
+              !this.isImagePreviewActive() && !this.isBinaryImage(),
             ),
           )
           .child(div().mx(10).my(4).h(1).bg(t.border))
@@ -2836,6 +2876,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
     const canBack = this.historyIdx > 0 || Boolean(this.file);
     const canForward = this.historyIdx < this.history.length - 1;
     const isMd = isMarkdownFile(this.file);
+    const isSvg = imageFileType(this.file) === "svg";
 
     return h_flex()
       .id("files-unified-topbar")
@@ -2899,7 +2940,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
             .flex_none()
             .gap(4)
             .items_center()
-            .when(isMd, row =>
+            .when(isMd || isSvg, row =>
               row
                 .child(
                   div()
@@ -2910,15 +2951,17 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                     .items_center()
                     .rounded(5)
                     .cursor_pointer()
-                    .when(this.mdPreview, el =>
+                    .when(isSvg ? this.imagePreview : this.mdPreview, el =>
                       el.bg(t.raised).border_1().border_color(t.border).text_color(t.foreground),
                     )
-                    .when(!this.mdPreview, el =>
+                    .when(isSvg ? !this.imagePreview : !this.mdPreview, el =>
                       el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)),
                     )
                     .text_size(11.5)
                     .on_click((_e, cx) => {
-                      this.mdPreview = true;
+                      if (isSvg) this.imagePreview = true;
+                      else this.mdPreview = true;
+                      this.diffView = false;
                       this.rawEditor = false;
                       this.findOpen = false;
                       this.mdSelection = null;
@@ -2935,14 +2978,15 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                     .items_center()
                     .rounded(5)
                     .cursor_pointer()
-                    .when(!this.mdPreview, el =>
+                    .when(isSvg ? !this.imagePreview : !this.mdPreview, el =>
                       el.bg(t.raised).border_1().border_color(t.border).text_color(t.foreground),
                     )
-                    .when(this.mdPreview, el =>
+                    .when(isSvg ? this.imagePreview : this.mdPreview, el =>
                       el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)),
                     )
                     .text_size(11.5)
                     .on_click((_e, cx) => {
+                      this.imagePreview = false;
                       this.mdPreview = false;
                       this.mdSelection = null;
                       cx.notify();
@@ -2964,7 +3008,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                 this.moreMenuOpen,
               ),
             )
-            .when(!isMd || !this.mdPreview, row =>
+            .when(!this.isBinaryImage() && !this.isImagePreviewActive() && (!isMd || !this.mdPreview), row =>
               row.child(
                 this.headerIconButton(
                   t,
@@ -3030,10 +3074,33 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       );
   },
 
+  renderImagePreview(t) {
+    const fallback = AvatarFallback.new()
+      .size_full().flex().items_center().justify_center().p(24)
+      .text_color(t.dim).text_size(12)
+      .child(this.imageError || "Cannot preview this image · unsupported format, missing or unreadable file");
+    return v_flex()
+      .id("files-image-preview").flex_1().min_w(0).min_h(0).h_full()
+      .child(
+        Avatar.new().id("files-image-canvas")
+          .flex_1().min_w(0).min_h(0).w_full().overflow_hidden().bg(t.raised)
+          .when(Boolean(this.fileImagePath), el =>
+            el.image(AvatarImage.new(this.fileImagePath).size_full()),
+          )
+          .fallback(fallback),
+      )
+      .child(
+        div().h(28).flex_none().px(12).flex().items_center()
+          .text_size(11).text_color(t.dim)
+          .child(`${imageFileType(this.file)?.toUpperCase() || "Image"} · Read-only preview`),
+      );
+  },
+
   renderFilePreviewPane(t, cx) {
     if (!this.file) {
       return this.renderQuickOpenHome(t, cx);
     }
+    if (this.isImagePreviewActive()) return this.renderImagePreview(t);
     const isMd = isMarkdownFile(this.file);
     const mdSel = isMd && this.mdPreview ? this.activeMarkdownSelection(false) : null;
     const mdBadge =
