@@ -35,6 +35,10 @@ import {
 } from "./git.js";
 
 const STORAGE_KEY = "ide-changes.saved";
+const COMMITS_HEIGHT_KEY = "ide-changes.commits-height";
+const COMMITS_DEFAULT_HEIGHT = 220;
+const COMMITS_MIN_HEIGHT = 76;
+const COMMITS_MAX_HEIGHT = 480;
 const RIGHT_SIDEBAR_WIDTH = 260;
 const DIFF_LINE_H = 20;
 
@@ -150,6 +154,14 @@ export default class IdeChanges extends View {
     this.selectedCommitId = null;
     this.uncommittedOnly = false;
     this.commitsSectionFolded = false;
+    this.commitsListHeight = COMMITS_DEFAULT_HEIGHT;
+    try {
+      const savedH = Number(localStorage.getItem(COMMITS_HEIGHT_KEY));
+      if (Number.isFinite(savedH) && savedH >= COMMITS_MIN_HEIGHT && savedH <= COMMITS_MAX_HEIGHT) {
+        this.commitsListHeight = savedH;
+      }
+    } catch {}
+    this.commitsResizeDrag = null;
     this.workingGroups = [];
     this.workingFiles = [];
     this.allBranchGroups = [];
@@ -2157,12 +2169,19 @@ export default class IdeChanges extends View {
     const uncommittedCount = this.workingFiles.length;
     const allCount = this.allBranchFiles.length;
     const folded = this.commitsSectionFolded;
+    const naturalH = this.commits.length * 39 + 8;
+    const maxAllowedH = Math.min(
+      COMMITS_MAX_HEIGHT,
+      Math.max(120, (this.panelSize?.height || 600) - 240),
+    );
+    const listH = Math.max(44, Math.min(this.commitsListHeight, maxAllowedH, naturalH));
+    const canResize = naturalH > COMMITS_MIN_HEIGHT;
+    const dragging = Boolean(this.commitsResizeDrag);
 
     return v_flex()
       .id("changes-commits-section")
       .flex_none()
-      .border_b(1)
-      .border_color(t.border)
+      .when(folded || !canResize, el => el.border_b(1).border_color(t.border))
       .child(
         h_flex()
           .id("changes-commits-header")
@@ -2207,156 +2226,202 @@ export default class IdeChanges extends View {
           ),
       )
       .when(!folded, sec =>
-        sec.child(
-          v_flex()
-            .id("changes-commits-list")
-            .max_h(168)
-            .overflow_y_scrollbar()
-            .py(3)
-            .gap(1)
-            .child(
-              h_flex()
-                .id("changes-scope-all")
-                .h(24)
-                .flex_none()
-                .mx(4)
-                .px(6)
-                .gap(6)
-                .rounded(5)
-                .items_center()
-                .cursor_pointer()
-                .when(isAllActive, el => el.bg(t.selected))
-                .when(!isAllActive, el => el.hover(s => s.bg(t.hover)))
-                .on_click((_e, cx) => {
-                  this.contextMenu = null;
-                  this.selectAllVsBase(cx);
-                })
-                .child(
-                  div()
-                    .flex_none()
-                    .size(6)
-                    .rounded(3)
-                    .when(isAllActive, el => el.bg(t.accent))
-                    .when(!isAllActive, el => el.border_1().border_color(t.dim)),
-                )
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .text_size(11.5)
-                    .font_medium()
-                    .text_color(isAllActive ? t.accent : t.foreground)
-                    .child(`All vs ${this.baseLabel}`),
-                )
-                .when(uncommittedCount > 0, el =>
-                  el.child(
-                    h_flex()
-                      .id("changes-uncommitted-toggle")
-                      .flex_none()
-                      .h(16)
-                      .px(4)
-                      .gap(3)
-                      .rounded(3)
-                      .items_center()
-                      .cursor_pointer()
-                      .border_1()
-                      .border_color(this.uncommittedOnly ? t.accent : t.border)
-                      .bg(this.uncommittedOnly ? t.selected : t.raised)
-                      .hover(s => s.bg(this.uncommittedOnly ? t.selected : t.hover))
-                      .tooltip(
-                        this.uncommittedOnly
-                          ? "Showing uncommitted only (click for All)"
-                          : `${uncommittedCount} uncommitted files (click to filter)`,
-                      )
-                      .on_click((_e, cx) => {
-                        cx.stop_propagation();
-                        this.contextMenu = null;
-                        this.toggleUncommittedOnly(cx);
-                      })
-                      .child(
-                        div()
-                          .flex_none()
-                          .size(4.5)
-                          .rounded(3)
-                          .bg(this.uncommittedOnly ? t.accent : GIT_DOT_COLOR.M),
-                      )
-                      .child(
-                        div()
-                          .text_size(10)
-                          .text_color(this.uncommittedOnly ? t.accent : t.muted)
-                          .child(String(uncommittedCount)),
-                      ),
-                  ),
-                )
-                .child(
-                  div()
-                    .flex_none()
-                    .text_size(10)
-                    .text_color(t.dim)
-                    .child(String(allCount)),
-                ),
-            )
-            .child(div().mx(8).my(2).h(1).bg(t.border).opacity(0.6))
-            .children(
-              this.commits.map(c => {
-                const isSelected = this.selectedCommitId === c.id;
-                const rel = compactRelTime(c.timestamp);
-                const metaParts = [c.shortHash];
-                if (this.multiRepo && c.repoRel) metaParts.push(c.repoRel);
-                if (rel) metaParts.push(rel);
-                if (c.filesChanged > 0) metaParts.push(`${c.filesChanged}f`);
-
-                return v_flex()
-                  .id(`changes-commit-${c.id}`)
+        sec
+          // Pinned "All vs <base>" scope row above the scrollable commit list
+          .child(
+            v_flex()
+              .flex_none()
+              .pt(3)
+              .pb(2)
+              .child(
+                h_flex()
+                  .id("changes-scope-all")
+                  .h(24)
                   .flex_none()
                   .mx(4)
                   .px(6)
-                  .py(3)
-                  .gap(1)
+                  .gap(6)
                   .rounded(5)
+                  .items_center()
                   .cursor_pointer()
-                  .when(isSelected, el => el.bg(t.selected))
-                  .when(!isSelected, el => el.hover(s => s.bg(t.hover)))
-                  .tooltip(`${c.shortHash} · ${c.subject}${c.author ? ` (${c.author})` : ""}`)
+                  .when(isAllActive, el => el.bg(t.selected))
+                  .when(!isAllActive, el => el.hover(s => s.bg(t.hover)))
                   .on_click((_e, cx) => {
                     this.contextMenu = null;
-                    this.selectCommit(c.id, cx);
+                    this.selectAllVsBase(cx);
                   })
                   .child(
-                    h_flex()
-                      .gap(6)
-                      .items_center()
-                      .child(
-                        div()
-                          .flex_none()
-                          .size(5.5)
-                          .rounded(3)
-                          .when(isSelected, el => el.bg(t.accent))
-                          .when(!isSelected, el => el.border_1().border_color(t.dim).opacity(0.75)),
-                      )
-                      .child(
-                        div()
-                          .flex_1()
-                          .min_w(0)
-                          .truncate()
-                          .text_size(11.5)
-                          .when(isSelected, el => el.font_medium().text_color(t.accent))
-                          .when(!isSelected, el => el.text_color(t.foreground))
-                          .child(c.subject || "(no commit message)"),
-                      ),
+                    div()
+                      .flex_none()
+                      .size(6)
+                      .rounded(3)
+                      .when(isAllActive, el => el.bg(t.accent))
+                      .when(!isAllActive, el => el.border_1().border_color(t.dim)),
                   )
                   .child(
                     div()
-                      .pl(11.5)
+                      .flex_1()
+                      .min_w(0)
                       .truncate()
+                      .text_size(11.5)
+                      .font_medium()
+                      .text_color(isAllActive ? t.accent : t.foreground)
+                      .child(`All vs ${this.baseLabel}`),
+                  )
+                  .when(uncommittedCount > 0, el =>
+                    el.child(
+                      h_flex()
+                        .id("changes-uncommitted-toggle")
+                        .flex_none()
+                        .h(16)
+                        .px(4)
+                        .gap(3)
+                        .rounded(3)
+                        .items_center()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(this.uncommittedOnly ? t.accent : t.border)
+                        .bg(this.uncommittedOnly ? t.selected : t.raised)
+                        .hover(s => s.bg(this.uncommittedOnly ? t.selected : t.hover))
+                        .tooltip(
+                          this.uncommittedOnly
+                            ? "Showing uncommitted only (click for All)"
+                            : `${uncommittedCount} uncommitted files (click to filter)`,
+                        )
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          this.contextMenu = null;
+                          this.toggleUncommittedOnly(cx);
+                        })
+                        .child(
+                          div()
+                            .flex_none()
+                            .size(4.5)
+                            .rounded(3)
+                            .bg(this.uncommittedOnly ? t.accent : GIT_DOT_COLOR.M),
+                        )
+                        .child(
+                          div()
+                            .text_size(10)
+                            .text_color(this.uncommittedOnly ? t.accent : t.muted)
+                            .child(String(uncommittedCount)),
+                        ),
+                    ),
+                  )
+                  .child(
+                    div()
+                      .flex_none()
                       .text_size(10)
                       .text_color(t.dim)
-                      .child(metaParts.join(" · ")),
-                  );
-              }),
+                      .child(String(allCount)),
+                  ),
+              )
+              .child(div().mx(8).mt(3).h(1).bg(t.border).opacity(0.6)),
+          )
+          // Explicitly sized wrapper so inner flex_1().min_h(0).overflow_y_scrollbar() scrolls reliably
+          .child(
+            v_flex()
+              .h(listH)
+              .flex_none()
+              .min_h(0)
+              .child(
+                v_flex()
+                  .id("changes-commits-list")
+                  .flex_1()
+                  .min_h(0)
+                  .overflow_y_scrollbar()
+                  .py(2)
+                  .gap(1)
+                  .children(
+                    this.commits.map(c => {
+                      const isSelected = this.selectedCommitId === c.id;
+                      const rel = compactRelTime(c.timestamp);
+                      const metaParts = [c.shortHash];
+                      if (this.multiRepo && c.repoRel) metaParts.push(c.repoRel);
+                      if (rel) metaParts.push(rel);
+                      if (c.filesChanged > 0) metaParts.push(`${c.filesChanged}f`);
+
+                      return v_flex()
+                        .id(`changes-commit-${c.id}`)
+                        .flex_none()
+                        .mx(4)
+                        .px(6)
+                        .py(3)
+                        .gap(1)
+                        .rounded(5)
+                        .cursor_pointer()
+                        .when(isSelected, el => el.bg(t.selected))
+                        .when(!isSelected, el => el.hover(s => s.bg(t.hover)))
+                        .tooltip(`${c.shortHash} · ${c.subject}${c.author ? ` (${c.author})` : ""}`)
+                        .on_click((_e, cx) => {
+                          this.contextMenu = null;
+                          this.selectCommit(c.id, cx);
+                        })
+                        .child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .child(
+                              div()
+                                .flex_none()
+                                .size(5.5)
+                                .rounded(3)
+                                .when(isSelected, el => el.bg(t.accent))
+                                .when(!isSelected, el =>
+                                  el.border_1().border_color(t.dim).opacity(0.75),
+                                ),
+                            )
+                            .child(
+                              div()
+                                .flex_1()
+                                .min_w(0)
+                                .truncate()
+                                .text_size(11.5)
+                                .when(isSelected, el => el.font_medium().text_color(t.accent))
+                                .when(!isSelected, el => el.text_color(t.foreground))
+                                .child(c.subject || "(no commit message)"),
+                            ),
+                        )
+                        .child(
+                          div()
+                            .pl(11.5)
+                            .truncate()
+                            .text_size(10)
+                            .text_color(t.dim)
+                            .child(metaParts.join(" · ")),
+                        );
+                    }),
+                  ),
+              ),
+          )
+          // Draggable resize handle between Commits list and File tree
+          .when(canResize, s =>
+            s.child(
+              div()
+                .id("changes-commits-resize-handle")
+                .h(6)
+                .flex_none()
+                .flex()
+                .items_center()
+                .cursor_row_resize()
+                .tooltip("Drag to resize commits list")
+                .hover(el => el.bg(t.hover))
+                .on_mouse_down("left", (e, cx) => {
+                  cx.stop_propagation();
+                  this.commitsResizeDrag = {
+                    startY: e.position?.y ?? 0,
+                    startH: listH,
+                  };
+                  cx.notify();
+                })
+                .child(
+                  div()
+                    .w_full()
+                    .h(dragging ? 2 : 1)
+                    .bg(dragging ? t.accent : t.border),
+                ),
             ),
-        ),
+          ),
       );
   }
 
@@ -2824,6 +2889,32 @@ export default class IdeChanges extends View {
       .track_focus(this.handle)
       .on_size_change(size => {
         this.panelSize = size;
+      })
+      .on_mouse_move((e, cx) => {
+        if (!this.commitsResizeDrag) return;
+        const y = e.position?.y ?? this.commitsResizeDrag.startY;
+        const maxAllowedH = Math.min(
+          COMMITS_MAX_HEIGHT,
+          Math.max(120, (this.panelSize?.height || 600) - 240),
+        );
+        const nextH = Math.round(
+          Math.max(
+            COMMITS_MIN_HEIGHT,
+            Math.min(maxAllowedH, this.commitsResizeDrag.startH + (y - this.commitsResizeDrag.startY)),
+          ),
+        );
+        if (nextH !== this.commitsListHeight) {
+          this.commitsListHeight = nextH;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (!this.commitsResizeDrag) return;
+        this.commitsResizeDrag = null;
+        try {
+          localStorage.setItem(COMMITS_HEIGHT_KEY, String(this.commitsListHeight));
+        } catch {}
+        cx.notify();
       })
       .on_key_down((e, cx) => {
         const k = (e.key || "").toLowerCase();
