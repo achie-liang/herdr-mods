@@ -1029,6 +1029,7 @@ export default class IdeFiles extends View {
     this.savedPanelWidth = currentPx > RIGHT_SIDEBAR_WIDTH + 40 ? Math.round(currentPx) : 680;
     this.previewCollapsed = true;
     this.rightSidebarCollapsed = false;
+    this.moreMenuOpen = false;
     try {
       setShared("ide.files.saved_panel_width", this.savedPanelWidth);
       run("layout.resize", { id: "panel", px: RIGHT_SIDEBAR_WIDTH });
@@ -1993,9 +1994,7 @@ export default class IdeFiles extends View {
         ),
       )
       // Unified Top Bar (← → Breadcrumbs | Preview/Source/Find/+Chat | 🔍 [>|])
-      .when(!this.previewCollapsed || this.centerPreview, el =>
-        el.child(this.renderUnifiedTopBar(t, range, activeRef)),
-      )
+      .child(this.renderUnifiedTopBar(t, range, activeRef))
       // Main Split Body: Left persistent File Viewer / Quick Open Home + Right collapsible Tree / Search sidebar
       .child(
         h_flex()
@@ -2012,7 +2011,7 @@ export default class IdeFiles extends View {
             row.child(this.renderWorkspaceSearchSidebar(t)),
           ),
       )
-      .when(Boolean(this.moreMenuOpen && this.file), el =>
+      .when(Boolean(this.moreMenuOpen && this.file && (!this.previewCollapsed || this.centerPreview)), el =>
         el.child(this.renderMoreMenuOverlay(t)),
       )
       .when(Boolean(this.contextMenu), el => el.child(this.renderContextMenuOverlay(t)));
