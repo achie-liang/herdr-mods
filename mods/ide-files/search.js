@@ -528,6 +528,7 @@ export const searchMethods = {
                 if (d.moved && dist > 16) {
                   pasteIntoTerminal(d.ref, cx, d.target);
                 } else {
+                  this.restorePreviewPane?.(cx);
                   this.show(g.path, cx, {
                     lineNo: m.line,
                     query: this.wsQuery,
@@ -549,12 +550,12 @@ export const searchMethods = {
 
     return v_flex()
       .id("ws-search-panel")
-      .w(SEARCH_SIDEBAR_WIDTH)
-      .flex_none()
+      .when(this.previewCollapsed, el => el.flex_1().min_w(0))
+      .when(!this.previewCollapsed, el =>
+        el.w(SEARCH_SIDEBAR_WIDTH).flex_none().border_l(1).border_color(t.border),
+      )
       .h_full()
       .min_h(0)
-      .border_l(1)
-      .border_color(t.border)
       .children([
         // Search Sidebar Header Bar
         h_flex()

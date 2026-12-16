@@ -3,6 +3,7 @@ import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { validateTarget, deliverConfirmed } from './delivery.js';
 import { securityMethods } from './security-ui.js';
 import { popoverAnchor } from './popup-layout.js';
+import { openBrowserTab, getActiveBrowserTab } from './ide-center.js';
 import {
   exec,
   readTextFile,
@@ -20,6 +21,7 @@ import {
   closeOverlay,
   shared,
   setShared,
+  window,
 } from "herdr";
 import {
   BRIDGE_PORT,
@@ -138,9 +140,17 @@ export default class IdeReview extends View {
     if (checking()) return;
     this.bootstrapBridge(cx);
     cx.timer.every(5000, cx => {
-      this.syncContextFile();
-      this.refreshExtStatus(cx);
-      this.reloadQueue(cx);
+      if (this.bridgeOnline) {
+        this.syncContextFile();
+        this.refreshExtStatus(cx);
+      } else {
+        this.bootstrapBridge(cx);
+      }
+    });
+    cx.timer.every(1200, cx => {
+      if (this.bridgeOnline && window()?.visible !== false) {
+        this.reloadQueue(cx);
+      }
     });
   }
 
@@ -253,20 +263,9 @@ export default class IdeReview extends View {
     return def.terminal || null;
   }
 
-  batchesForAgent(agentAddr = this.effectiveAgentAddress()) {
-    if (!this.batches.length) return [];
-    if (!agentAddr) return this.batches;
-    const ctx = currentWorkspaceContext();
-    const knownAddrs = new Set(ctx.agents.map(a => a.address));
-    const defaultAddr = resolveTargetAgent(null, null).terminal;
-
-    return this.batches.filter(b => {
-      const bt = b.targetTerminal;
-      if (!bt || bt === "default" || !knownAddrs.has(bt)) {
-        return !defaultAddr || agentAddr === defaultAddr;
-      }
-      return bt === agentAddr;
-    });
+  batchesForAgent() {
+    // Both embedded browser and Chrome extension annotations stay visible regardless of To: selection.
+    return this.batches;
   }
 
   countItemsForAgent(agentAddr) {
@@ -491,6 +490,37 @@ export default class IdeReview extends View {
     exec('open', [url]).catch(() => notify({ title: '无法打开系统设置', body: '请手动打开「系统设置 › 隐私与安全性」。', level: 'error' }));
   }
 
+  renderBrowserButton(t) {
+    const activeBrowser = Boolean(getActiveBrowserTab());
+    return h_flex()
+      .id("ui-review-open-browser")
+      .h(24)
+      .px(8)
+      .gap(5)
+      .flex_none()
+      .items_center()
+      .rounded(5)
+      .cursor_pointer()
+      .bg(activeBrowser ? t.selected : t.surface)
+      .border(1)
+      .border_color(activeBrowser ? t.accent : t.border)
+      .text_size(11.2)
+      .font_medium()
+      .text_color(activeBrowser ? t.accent : t.foreground)
+      .hover(s => s.bg(t.hover))
+      .tooltip("在中间区域打开或返回内置浏览器（默认标注方式，⇧⌥A 开启标注）")
+      .on_mouse_down("left", (_e, cx) => {
+        cx.stop_propagation();
+        openBrowserTab();
+      })
+      .child(
+        svg("mods/workspace-chrome/monitor.svg")
+          .size(13)
+          .text_color(activeBrowser ? t.accent : t.muted),
+      )
+      .child("打开浏览器");
+  }
+
   renderTopBar(t, batch, cx) {
     const stop = (_e, cx) => cx.stop_propagation();
     const ctx = currentWorkspaceContext();
@@ -500,7 +530,7 @@ export default class IdeReview extends View {
       batch?.targetPane,
     );
     const selectedLabel = ctx.agents.find(a => a.address === currentAgentAddr)?.displayLabel || resolvedTarget.label;
-    const targetPickerWidth = Math.max(90, Math.min(180, this.panelWidth - (batch ? 390 : 265)));
+    const targetPickerWidth = Math.max(84, Math.min(170, this.panelWidth - (batch ? 465 : 340)));
     const visibleBatches = this.batchesForAgent(currentAgentAddr);
     const activeCount = batch
       ? this.sendAllPages && visibleBatches.length > 1
@@ -522,7 +552,7 @@ export default class IdeReview extends View {
         h_flex()
           .h(38)
           .px(10)
-          .gap(8)
+          .gap(6)
           .items_center()
           .child(
             h_flex()
@@ -537,6 +567,7 @@ export default class IdeReview extends View {
                   .child("UI Review"),
               ),
           )
+          .child(this.renderBrowserButton(t))
           .child(this.renderConnectionPill(t))
           .child(div().flex_1())
           // Target Agent Picker Button
@@ -697,15 +728,16 @@ export default class IdeReview extends View {
               } catch {}
               const pageTitle = b.title?.trim() || hostPath;
               const count = (b.items || []).length;
+              const sourceLabel = b.clientId === "webview" ? "内置浏览器" : "Chrome 插件";
               return h_flex()
                 .id(`batch-tab-${b.id}`)
-                .tooltip(b.url || '未知页面')
-                .w(156)
+                .tooltip(`${b.url || "未知页面"} · 来源：${sourceLabel}`)
+                .w(168)
                 .flex_none()
-                .min_w(90)
+                .min_w(96)
                 .h(31)
                 .px(10)
-                .gap(6)
+                .gap(5)
                 .items_center()
                 .rounded_t(9)
                 .border_b(1)
@@ -716,6 +748,17 @@ export default class IdeReview extends View {
                 .when(!isSelected, el => el.hover(s => s.bg(t.hover)))
                 .on_mouse_down("left", stop)
                 .on_click((_e, cx) => this.selectBatch(b.id, cx))
+                .child(
+                  div()
+                    .px(4)
+                    .py(1)
+                    .rounded(4)
+                    .flex_none()
+                    .bg(b.clientId === "webview" ? t.selected : t.surface)
+                    .text_size(9.5)
+                    .text_color(b.clientId === "webview" ? t.accent : t.dim)
+                    .child(b.clientId === "webview" ? "内置" : "Chrome"),
+                )
                 .child(
                   div()
                     .flex_1()
@@ -740,6 +783,28 @@ export default class IdeReview extends View {
             }),
           )
           .child(div().flex_1())
+          .when(Boolean(activeBatch?.url && /^https?:\/\//i.test(activeBatch.url)), el =>
+            el.child(
+              h_flex()
+                .id("btn-open-batch-browser")
+                .h(22)
+                .px(7)
+                .gap(4)
+                .items_center()
+                .rounded(4)
+                .bg(t.surface)
+                .border(1)
+                .border_color(t.border)
+                .text_size(11)
+                .text_color(t.muted)
+                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("在中间内置浏览器打开此页面")
+                .on_mouse_down("left", stop)
+                .on_click(() => openBrowserTab(activeBatch.url))
+                .child(svg("mods/workspace-chrome/monitor.svg").size(11))
+                .child("打开页面"),
+            ),
+          )
           .when(visibleBatches.length > 1, el =>
             el.child(
               h_flex()

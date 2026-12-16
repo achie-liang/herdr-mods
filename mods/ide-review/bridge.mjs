@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { installChromeExtension } from './chrome-install.mjs';
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const PORT = Number(process.env.HERDR_ANNOTATE_PORT || 17501);
 const HOST = '127.0.0.1';
 const EXT_ID = 'gmgfppipckmjcfgfhlcokjpjmmobbopn';
@@ -64,8 +64,9 @@ function dirs(home) {
 function credentials(p, create = false) {
   noLink(p.auth);
   let data = readJSON(p.auth, null);
-  if (!data && create) { data = { admin: secret(), clients: [] }; atomic(p.auth, data); }
+  if (!data && create) { data = { admin: secret(), webview: secret(), clients: [] }; atomic(p.auth, data); }
   if (!data?.admin || !Array.isArray(data.clients)) throw fail(500, 'Start the bridge first');
+  if (!data.webview && create) { data = { ...data, webview: secret() }; atomic(p.auth, data); }
   fs.chmodSync(p.auth, 0o600);
   return data;
 }
@@ -101,7 +102,17 @@ function cleanup(p, q) {
   }
   return bytes;
 }
-function annotation(body) {
+function isReviewPageURL(value, allowLocalHtml = false) {
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol)) return true;
+    if (allowLocalHtml && url.protocol === 'file:' && !url.hostname) {
+      return /\.html?$/i.test(decodeURIComponent(url.pathname));
+    }
+    return false;
+  } catch { return false; }
+}
+function annotation(body, { allowLocalHtml = false } = {}) {
   if (!plain(body)) throw fail(400, 'Invalid annotation');
   const allowed = ['action', 'url', 'title', 'globalNote', 'items', 'viewport', 'targetTerminal', 'requestId', 'screenshotDataUrl', 'replaceSameUrl'];
   if (Object.keys(body).some(k => !allowed.includes(k))) throw fail(400, 'Unknown annotation field');
@@ -124,7 +135,7 @@ function annotation(body) {
   });
   if (Buffer.byteLength(JSON.stringify(items)) > 65536) throw fail(413, 'Annotation metadata too large');
   const url = string(body.url, 2048);
-  try { if (!['http:', 'https:'].includes(new URL(url).protocol)) throw new Error(); } catch { throw fail(400, 'Invalid page URL'); }
+  if (!isReviewPageURL(url, allowLocalHtml)) throw fail(400, 'Invalid page URL');
   const requestId = string(body.requestId, 128);
   if (!/^[a-zA-Z0-9_-]{8,128}$/.test(requestId)) throw fail(400, 'Invalid request identifier');
   let screenshot = null;
@@ -136,7 +147,8 @@ function annotation(body) {
     const w = screenshot.readUInt32BE(16), h = screenshot.readUInt32BE(20);
     if (!w || !h || w > 16000 || h > 16000 || w * h > 64000000) throw fail(400, 'Invalid image dimensions');
   }
-  return { url, title: string(body.title, 1024), globalNote: string(body.globalNote, 16384), targetTerminal: string(body.targetTerminal, 128, 'default'), requestId, items, screenshot };
+  const viewport = plain(body.viewport) && ['width','height'].every(k => Number.isSafeInteger(body.viewport[k]) && body.viewport[k] > 0 && body.viewport[k] <= 32768) ? { width: body.viewport.width, height: body.viewport.height } : null;
+  return { url, title: string(body.title, 1024), globalNote: string(body.globalNote, 16384), targetTerminal: string(body.targetTerminal, 128, 'default'), requestId, items, screenshot, ...(viewport ? { viewport } : {}) };
 }
 async function bodyRead(req) {
   if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw fail(415, 'JSON required');
@@ -162,7 +174,10 @@ function server(home) {
       const origin = req.headers.origin;
       const extOrigin = `chrome-extension://${EXT_ID}`;
       if (origin && origin !== extOrigin) throw fail(403, 'Origin refused');
-      const route = new URL(req.url, `http://${HOST}:${PORT}`).pathname;
+      const target = new URL(req.url, `http://${HOST}:${PORT}`);
+      const route = target.pathname;
+      const nativeRoute = route === '/native/status' || route === '/native/annotations';
+      if (nativeRoute && (origin || req.method === 'OPTIONS')) throw fail(403, 'Origin refused');
       if (req.method === 'OPTIONS') {
         if (!origin || origin !== extOrigin) throw fail(403, 'Origin refused');
         res.setHeader('Access-Control-Allow-Origin', origin); res.setHeader('Vary', 'Origin');
@@ -181,15 +196,48 @@ function server(home) {
         atomic(p.auth, auth); reply(200, { ok: true, token }); return;
       }
       const token = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '')?.[1];
-      const admin = equal(token, auth.admin);
-      const client = auth.clients.find(c => equal(token, c.token));
-      if (!admin && !client) throw fail(401, 'Authentication required');
-      if (origin && (admin || client?.extensionId !== EXT_ID)) throw fail(403, 'Origin refused');
-      const key = admin ? 'admin' : client.token;
+      const native = nativeRoute && Boolean(auth.webview) && equal(token, auth.webview);
+      const admin = !nativeRoute && equal(token, auth.admin);
+      const client = !nativeRoute && auth.clients.find(c => equal(token, c.token));
+      if (!admin && !client && !native) throw fail(401, 'Authentication required');
+      if (origin && (admin || native || client?.extensionId !== EXT_ID)) throw fail(403, 'Origin refused');
+      const key = admin ? 'admin' : native ? 'webview' : client.token;
       const now = Date.now(), limit = limits.get(key);
       if (!limit || now - limit.since > 60000) limits.set(key, { since: now, count: 1 });
       else if (++limit.count > 1200) throw fail(429, 'Rate limit exceeded');
       if (route.startsWith('/admin/') && !admin) throw fail(403, 'Local administration only');
+      if (route === '/native/status' && req.method === 'GET') {
+        const ctx = readJSON(p.context, {});
+        const agents = (Array.isArray(ctx.agents) ? ctx.agents : []).filter(a => !String(a.address).includes('/')).map(a => ({
+          address: a.address, space: a.space, spaceName: a.spaceName, sessionName: a.sessionName, programName: a.programName, displayLabel: a.displayLabel, focused: a.focused,
+        }));
+        const url = target.searchParams.get('url');
+        const draft = url ? queueRead(p).batches.find(b => b.clientId === 'webview' && b.url === url) : null;
+        reply(200, { ok: true, version: VERSION, cwd: ctx.cwd || '',
+          ...(draft ? { draft: { items: draft.items, globalNote: draft.globalNote, targetTerminal: draft.targetTerminal } } : {}),
+          activeSpace: ctx.activeSpace ? { id: ctx.activeSpace.id, name: ctx.activeSpace.name } : null,
+          focused: { terminal: ctx.focused?.terminal || null }, agents }); return;
+      }
+      if (route === '/native/annotations' && req.method === 'POST') {
+        const clientId = 'webview';
+        const a = annotation(await bodyRead(req), { allowLocalHtml: true });
+        await serial(() => {
+          const q = queueRead(p);
+          if (q.batches.some(b => b.requestId === a.requestId && b.clientId === clientId)) { reply(200, { ok: true, staged: true }); return; }
+          const bytes = cleanup(p, q);
+          if (a.screenshot && bytes + a.screenshot.length > SHOT_QUOTA) throw fail(413, 'Screenshot quota exceeded');
+          const same = q.batches.find(b => b.clientId === clientId && b.url === a.url);
+          const shot = a.screenshot ? `shot-${randomUUID()}.png` : same?.shot;
+          if (a.screenshot) { const file = path.join(p.shots, shot); noLink(file); fs.writeFileSync(file, a.screenshot, { flag: 'wx', mode: 0o600 }); }
+          const { screenshot, ...meta } = a;
+          const batch = { ...meta, id: same?.id || randomUUID(), createdAt: same?.createdAt || now, action: 'stage', untrusted: true, clientId, ...(shot ? { shot, screenshotAbsPath: path.join(p.shots, shot), screenshotRelPath: `data/annotations/shots/${shot}` } : {}) };
+          if (same && (a.items.length || a.globalNote)) q.batches = q.batches.map(b => b === same ? batch : b);
+          else if (same) q.batches = q.batches.filter(b => b !== same);
+          else if (a.items.length || a.globalNote) q.batches.unshift(batch);
+          q.revision++; cleanup(p, q); atomic(p.queue, q);
+          reply(200, { ok: true, staged: true });
+        }); return;
+      }
       if (route === '/admin/identity' && req.method === 'GET') { reply(200, { ok: true, version: VERSION, home }); return; }
       if (route === '/admin/status' && req.method === 'GET') {
         reply(200, { ok: true, installed: auth.clients.length > 0, connected: auth.clients.some(c => now - (c.lastSeen || 0) < 60000), version: VERSION, pairedAt: auth.clients[0]?.pairedAt || null }); return;
@@ -207,7 +255,7 @@ function server(home) {
         auth.clients = []; pairing = null; atomic(p.auth, auth); limits.clear(); reply(200, { ok: true }); return;
       }
       if (route === '/admin/rotate' && req.method === 'POST') {
-        auth = { admin: secret(), clients: [] }; pairing = null; atomic(p.auth, auth); limits.clear(); reply(200, { ok: true }); return;
+        auth = { admin: secret(), webview: secret(), clients: [] }; pairing = null; atomic(p.auth, auth); limits.clear(); reply(200, { ok: true }); return;
       }
       if (route === '/admin/shutdown' && req.method === 'POST') {
         reply(200, { ok: true }); setTimeout(() => srv.close(() => process.exit(0)), 50).unref(); return;
@@ -300,14 +348,27 @@ async function main() {
   if (mode === '--install-ext' || mode === '--update-ext') {
     console.log(JSON.stringify(await installChromeExtension(home))); return;
   }
+  if (mode === '--webview-config') {
+    const p = dirs(home);
+    const auth = credentials(p, true);
+    console.log(JSON.stringify({ ok: true, token: auth.webview, bridgePort: PORT })); return;
+  }
   if (mode === '--daemon') {
     // Public health is not identity. Never reuse an unauthenticated/foreign listener.
     let occupied = false;
     try { await fetch(`http://${HOST}:${PORT}/api/ping`, { signal: AbortSignal.timeout(500) }); occupied = true; } catch {}
     if (occupied) {
       const identity = await localRequest(home, '/admin/identity');
-      if (identity.home !== home || identity.version !== VERSION) throw new Error('Foreign or outdated bridge; stop it locally first');
-      console.log(JSON.stringify({ ok: true })); return;
+      if (identity.home !== home) throw new Error('Foreign bridge; stop it locally first');
+      if (identity.version === VERSION) { console.log(JSON.stringify({ ok: true })); return; }
+      // Verified same-home older bridge: cleanly replace it with the current version.
+      await localRequest(home, '/admin/shutdown', {}).catch(() => {});
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        try { await fetch(`http://${HOST}:${PORT}/api/ping`, { signal: AbortSignal.timeout(200) }); }
+        catch { occupied = false; break; }
+      }
+      if (occupied) throw new Error('Outdated bridge did not exit; stop it locally first');
     }
     dirs(home);
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--serve', '--app-home', home], { detached: true, stdio: 'ignore', env: process.env });

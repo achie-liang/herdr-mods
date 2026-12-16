@@ -12,7 +12,16 @@ import {
   notify,
   nextCommand,
   shared,
+  setShared,
+  props,
+  layout,
+  run,
 } from "herdr";
+import {
+  openWorkspaceFileTab,
+  openBrowserTab,
+  getActiveFileTab,
+} from "./ide-center.js";
 import { getFileIcon, ICON_PREFIX } from "./icons.js";
 import {
   PER_FOLDER,
@@ -43,9 +52,24 @@ import { previewMethods } from "./preview.js";
 const STORAGE_KEY = "ide-files.saved";
 const PREFS_KEY = "ide-files.prefs";
 
+function findLayoutNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
 export default class IdeFiles extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    this.centerPreview = props()?.centerPreview === true;
+    this.centerFileKey = null;
+    this.pendingCenterFileKey = null;
+    this.previewCollapsed = false;
+    this.savedPanelWidth = null;
+    this.pendingRestoreSeq = 0;
     this.saved = new Map();
     try {
       const raw = JSON.parse(
@@ -319,6 +343,12 @@ export default class IdeFiles extends View {
       cx.notify();
     });
 
+    // Center preview is driven by the active center file tab, not panel explorer polling.
+    if (this.centerPreview) {
+      this.rightSidebarCollapsed = true;
+      return;
+    }
+
     // Listen for mod key commands (cmd-f, cmd-shift-f, cmd-g, cmd-shift-g, focus)
     cx.spawn(async cx => {
       for (;;) {
@@ -369,7 +399,7 @@ export default class IdeFiles extends View {
   }
 
   persistFolders() {
-    if (!this.context?.key) return;
+    if (this.centerPreview || !this.context?.key) return;
     this.saved.set(this.context.key, {
       folders: new Set(this.folders),
       recents: [...(this.recents || [])],
@@ -506,6 +536,7 @@ export default class IdeFiles extends View {
       if (req.path) {
         this.searchMode = false;
         this.rawEditor = false;
+        this.restorePreviewPane(cx);
         this.show(
           req.path,
           cx,
@@ -535,6 +566,10 @@ export default class IdeFiles extends View {
     }
     if (it.action === "chat") {
       pasteIntoTerminal(it.value, cx, target);
+    } else if (it.action === "open_center_file") {
+      this.openTreeFileTab(it.value, { forceCode: true }, cx);
+    } else if (it.action === "open_center_browser") {
+      this.openHtmlFileInBrowser(it.value, cx);
     } else if (it.action === "copy") {
       cx.write_to_clipboard(it.value);
       notify({ title: "Copied", body: it.label, timeout: 1500 });
@@ -965,12 +1000,94 @@ export default class IdeFiles extends View {
   buildEntryMenuItems(path, dir, lineNo = null) {
     const ref = formatRef(this.refPath(path), dir, lineNo, lineNo);
     const full = this.root ? `${this.root}/${path}` : path;
+    const isHtml = !dir && /\.html?$/i.test(path);
+    const openItems = dir
+      ? []
+      : isHtml
+        ? [
+            { label: "Preview HTML in Browser", action: "open_center_browser", value: path },
+            { label: "Open Source in Center Tab", action: "open_center_file", value: path, divider: true },
+          ]
+        : [
+            { label: "Open in Center Tab", action: "open_center_file", value: path, divider: true },
+          ];
     return [
+      ...openItems,
       { label: `Add to Chat (${ref})`, action: "chat", value: ref },
       { label: `Copy ${ref}`, action: "copy", value: ref, divider: true },
       { label: "Copy Relative Path", action: "copy", value: dir ? `${path}/` : path },
       { label: "Copy Full Path", action: "copy", value: full },
     ];
+  }
+
+  collapsePreviewPane(cx) {
+    if (this.centerPreview) return;
+    this.pendingRestoreSeq = (this.pendingRestoreSeq || 0) + 1;
+    if (this.previewCollapsed) return;
+    const panelNode = findLayoutNode(layout?.(), "panel");
+    const currentPx = Number(panelNode?.size?.px) || Number(this.panelSize?.width) || 680;
+    this.savedPanelWidth = currentPx > RIGHT_SIDEBAR_WIDTH + 40 ? Math.round(currentPx) : 680;
+    this.previewCollapsed = true;
+    this.rightSidebarCollapsed = false;
+    try {
+      setShared("ide.files.saved_panel_width", this.savedPanelWidth);
+      run("layout.resize", { id: "panel", px: RIGHT_SIDEBAR_WIDTH });
+    } catch {}
+    cx?.notify?.();
+  }
+
+  restorePreviewPane(cx, { resize = true } = {}) {
+    if (this.centerPreview) return;
+    this.pendingRestoreSeq = (this.pendingRestoreSeq || 0) + 1;
+    if (!this.previewCollapsed) return;
+    this.previewCollapsed = false;
+    const targetPx =
+      this.savedPanelWidth ||
+      Number(shared?.("ide.files.saved_panel_width")) ||
+      680;
+    this.savedPanelWidth = null;
+    try {
+      setShared("ide.files.saved_panel_width", null);
+      if (resize) run("layout.resize", { id: "panel", px: targetPx });
+    } catch {}
+    cx?.notify?.();
+  }
+
+  scheduleSingleClickRestore(path, cx) {
+    const seq = (this.pendingRestoreSeq = (this.pendingRestoreSeq || 0) + 1);
+    if (!cx?.spawn) {
+      this.restorePreviewPane(cx);
+      this.show(path, cx);
+      return;
+    }
+    cx.spawn(async cx => {
+      await cx.sleep(240);
+      if (this.pendingRestoreSeq !== seq) return;
+      this.restorePreviewPane(cx);
+      this.show(path, cx);
+      cx.notify();
+    });
+  }
+
+  openHtmlFileInBrowser(path, cx = null) {
+    if (!this.root || !path) return;
+    this.pendingRestoreSeq = (this.pendingRestoreSeq || 0) + 1;
+    this.addRecentFile(path);
+    openBrowserTab("", { root: this.root, machine: this.on || null, path });
+    this.collapsePreviewPane(cx);
+  }
+
+  openTreeFileTab(path, { forceCode = false } = {}, cx = null) {
+    if (!this.root || !path) return;
+    this.pendingRestoreSeq = (this.pendingRestoreSeq || 0) + 1;
+    const file = { root: this.root, machine: this.on || null, path };
+    this.addRecentFile(path);
+    if (!forceCode && /\.html?$/i.test(path)) {
+      openBrowserTab("", file);
+    } else {
+      openWorkspaceFileTab({ ...file, agentCwd: this.agentCwd });
+    }
+    this.collapsePreviewPane(cx);
   }
 
   rows(prefix, depth, out, t) {
@@ -987,6 +1104,7 @@ export default class IdeFiles extends View {
       const ref = formatRef(this.refPath(path), entry.dir);
       const isDragged = this.drag?.path === path && this.drag?.moved;
       const isActiveFile = !entry.dir && this.file === path;
+      const isHTML = !entry.dir && /\.html?$/i.test(path);
       const isDirtyEntry =
         !entry.dir &&
         ((this.file === path && this.fileDirty) || this.dirtyFiles?.has(path));
@@ -1026,6 +1144,13 @@ export default class IdeFiles extends View {
           .when(isActiveFile, el => el.bg(t.selected))
           .when(isDragged, el => el.bg(t.selected).opacity(0.75))
           .when(!isActiveFile, el => el.hover(s => s.bg(t.hover)))
+          .when(!entry.dir, el =>
+            el.tooltip(
+              isHTML
+                ? "单击查看源码 · 双击在内置浏览器中打开"
+                : "单击预览 · 双击在中间区域打开",
+            ),
+          )
           .on_mouse_down("left", (e, cx) => {
             cx.stop_propagation();
             this.contextMenu = null;
@@ -1034,6 +1159,7 @@ export default class IdeFiles extends View {
             this.drag = {
               kind: "entry",
               path,
+              clickCount: e.click_count,
               dir: entry.dir,
               ref,
               startX: e.position.x,
@@ -1056,7 +1182,13 @@ export default class IdeFiles extends View {
               pasteIntoTerminal(d.ref, cx, d.target);
             } else if (d.path === path) {
               if (entry.dir) this.toggle(path, cx);
-              else this.show(path, cx);
+              else if (!d.moved && dist <= 8 && d.clickCount === 2) {
+                this.openTreeFileTab(path, {}, cx);
+              } else if (this.previewCollapsed) {
+                this.scheduleSingleClickRestore(path, cx);
+              } else {
+                this.show(path, cx);
+              }
             }
             cx.notify();
           })
@@ -1255,12 +1387,12 @@ export default class IdeFiles extends View {
     return v_flex()
       .id("files-explorer-sidebar")
       .relative()
-      .w(RIGHT_SIDEBAR_WIDTH)
-      .flex_none()
+      .when(this.previewCollapsed, el => el.flex_1().min_w(0))
+      .when(!this.previewCollapsed, el =>
+        el.w(RIGHT_SIDEBAR_WIDTH).flex_none().border_l(1).border_color(t.border),
+      )
       .h_full()
       .min_h(0)
-      .border_l(1)
-      .border_color(t.border)
       .child(
         h_flex()
           .id("files-header")
@@ -1371,6 +1503,19 @@ export default class IdeFiles extends View {
               .flex_none()
               .gap(2)
               .items_center()
+              .when(Boolean(this.previewCollapsed), row =>
+                row.child(
+                  this.headerIconButton(
+                    t,
+                    "files-restore-preview",
+                    "panel-right",
+                    "恢复文件预览区域",
+                    (_e, cx) => {
+                      this.restorePreviewPane(cx);
+                    },
+                  ),
+                ),
+              )
               .child(
                 this.headerIconButton(
                   t,
@@ -1601,11 +1746,52 @@ export default class IdeFiles extends View {
     });
   }
 
+  activeFileTab() {
+    return getActiveFileTab();
+  }
+
+  syncCenterFile(tab, key, cx) {
+    if (this.centerFileKey === key || this.pendingCenterFileKey === key) return;
+    this.pendingCenterFileKey = key;
+    cx.spawn(async cx => {
+      if (this.pendingCenterFileKey !== key) return;
+      this.pendingCenterFileKey = null;
+      const active = this.activeFileTab();
+      if (active?.id !== tab.id || active.openRequest !== tab.openRequest) return;
+      this.centerFileKey = key;
+      this.root = tab.file.root;
+      this.baseRoot = tab.file.root;
+      this.on = tab.file.machine || null;
+      this.agentCwd = tab.file.agentCwd || null;
+      this.findOpen = false;
+      this.diffView = false;
+      this.show(tab.file.path, cx, { fromHistory: true });
+      cx.notify();
+    });
+  }
+
   render(cx) {
-    if (!this.current(this.context)) this.refresh(cx);
-    this.checkPendingSync(cx);
-    this.rememberTarget();
     const t = theme();
+    if (this.centerPreview) {
+      const tab = this.activeFileTab();
+      const key = tab ? JSON.stringify([tab.id, tab.openRequest]) : null;
+      if (tab) this.syncCenterFile(tab, key, cx);
+      if (!tab || this.centerFileKey !== key) {
+        return div()
+          .size_full()
+          .rounded(10)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.background)
+          .p(12)
+          .text_color(t.dim)
+          .child(tab ? "Loading file…" : "");
+      }
+    } else {
+      if (!this.current(this.context)) this.refresh(cx);
+      this.checkPendingSync(cx);
+    }
+    this.rememberTarget();
     const range = this.selectedRange();
     const activeRef = this.getActiveSelectionRef();
 
@@ -1622,13 +1808,16 @@ export default class IdeFiles extends View {
       .border_color(this.drag?.moved ? t.accent : t.border)
       .text_color(t.foreground)
       .text_size(13)
-      .on_size_change(size => {
+      .on_size_change((size, cx) => {
         this.panelSize = size;
+        if (!this.centerPreview && this.previewCollapsed && size?.width > RIGHT_SIDEBAR_WIDTH + 80) {
+          this.restorePreviewPane(cx, { resize: false });
+        }
       })
       .on_key_down((e, cx) => {
         const k = (e.key || "").toLowerCase();
         const cmdOrCtrl = Boolean(e.modifiers?.platform || e.modifiers?.control);
-        if (cmdOrCtrl && k === "s" && this.file) {
+        if (!this.centerPreview && cmdOrCtrl && k === "s" && this.file) {
           cx.stop_propagation();
           this.saveCurrentFile(cx);
           return;
@@ -1641,7 +1830,7 @@ export default class IdeFiles extends View {
             return;
           }
         }
-        if (cmdOrCtrl && k === "f" && e.modifiers?.shift) {
+        if (!this.centerPreview && cmdOrCtrl && k === "f" && e.modifiers?.shift) {
           cx.stop_propagation();
           this.openWorkspaceSearch(cx);
           return;
@@ -1804,18 +1993,22 @@ export default class IdeFiles extends View {
         ),
       )
       // Unified Top Bar (← → Breadcrumbs | Preview/Source/Find/+Chat | 🔍 [>|])
-      .child(this.renderUnifiedTopBar(t, range, activeRef))
+      .when(!this.previewCollapsed || this.centerPreview, el =>
+        el.child(this.renderUnifiedTopBar(t, range, activeRef)),
+      )
       // Main Split Body: Left persistent File Viewer / Quick Open Home + Right collapsible Tree / Search sidebar
       .child(
         h_flex()
           .flex_1()
           .min_h(0)
           .w_full()
-          .child(this.renderFilePreviewPane(t, cx))
-          .when(!this.rightSidebarCollapsed && !this.searchMode, row =>
+          .when(!this.previewCollapsed || this.centerPreview, row =>
+            row.child(this.renderFilePreviewPane(t, cx)),
+          )
+          .when(!this.centerPreview && !this.rightSidebarCollapsed && !this.searchMode, row =>
             row.child(this.renderExplorerSidebar(t)),
           )
-          .when(!this.rightSidebarCollapsed && this.searchMode, row =>
+          .when(!this.centerPreview && !this.rightSidebarCollapsed && this.searchMode, row =>
             row.child(this.renderWorkspaceSearchSidebar(t)),
           ),
       )

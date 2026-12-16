@@ -242,7 +242,7 @@ export const previewMethods = {
   },
 
   enterEditMode(lineNo, col, cx) {
-    if (!this.file || this.isBinaryImage() || this.fileTruncated || !this.lines.length) return;
+    if (this.centerPreview || !this.file || this.isBinaryImage() || this.fileTruncated || !this.lines.length) return;
     this.imagePreview = false;
     const ln = Math.max(1, Math.min(this.lines.length, lineNo || 1));
     const lineText = this.lines[ln - 1] ?? "";
@@ -376,7 +376,7 @@ export const previewMethods = {
   },
 
   async saveCurrentFile(cx, silent = false) {
-    if (!this.file || !this.root || this.isBinaryImage() || this.isImagePreviewActive() || this.diskText == null || this.fileTruncated) return;
+    if (this.centerPreview || !this.file || !this.root || this.isBinaryImage() || this.isImagePreviewActive() || this.diskText == null || this.fileTruncated) return;
     const path = this.file;
     const root = this.root;
     let nextVal = this.rawText;
@@ -1009,8 +1009,10 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       return;
     }
 
-    this.addRecentFile(path);
-    this.revealFileInTree(path, cx);
+    if (!this.centerPreview) {
+      this.addRecentFile(path);
+      this.revealFileInTree(path, cx);
+    }
 
     if (isMarkdownFile(path) && !jumpOpts?.query && jumpOpts?.lineNo == null) {
       this.mdPreview = true;
@@ -1101,7 +1103,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
         try {
           this.code = EditorState.new({
             language: LANG[this.fileExt] ?? this.fileExt,
-            readonly: truncated,
+            readonly: truncated || this.centerPreview,
             value: clipped,
             line_numbers: this.showLineNumbers !== false,
             soft_wrap: Boolean(this.wordWrap),
@@ -2584,18 +2586,21 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
         div()
           .id(`crumb-${folderPath}`)
           .flex_none()
-          .cursor_pointer()
           .text_size(12.5)
           .text_color(t.muted)
-          .hover(s => s.text_color(t.foreground))
-          .on_click((_e, cx) => {
-            this.rightSidebarCollapsed = false;
-            this.searchMode = false;
-            if (!this.folders.has(folderPath)) {
-              this.toggle(folderPath, cx);
-            }
-            cx.notify();
-          })
+          .when(!this.centerPreview, el =>
+            el
+              .cursor_pointer()
+              .hover(s => s.text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.rightSidebarCollapsed = false;
+                this.searchMode = false;
+                if (!this.folders.has(folderPath)) {
+                  this.toggle(folderPath, cx);
+                }
+                cx.notify();
+              }),
+          )
           .child(seg),
       );
       crumbs.push(
@@ -2738,7 +2743,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
               "more-save-file",
               "Save File",
               "⌘S",
-              Boolean(this.file && !this.isImagePreviewActive() && !this.isBinaryImage() && this.diskText != null && !this.fileTruncated),
+              Boolean(!this.centerPreview && this.file && !this.isImagePreviewActive() && !this.isBinaryImage() && this.diskText != null && !this.fileTruncated),
               (_e, cx) => this.saveCurrentFile(cx),
             ),
           )
@@ -2900,7 +2905,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       .items_center()
       .border_b(1)
       .border_color(t.border)
-      .child(
+      .when(!this.centerPreview, bar => bar.child(
         h_flex()
           .flex_none()
           .gap(2)
@@ -2945,7 +2950,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
               .tooltip("Forward")
               .child(svg(`${ICON_PREFIX}/codicon-arrow-right.svg`).size(13.5)),
           ),
-      )
+      ))
       .child(this.renderBreadcrumbs(t))
       .when(Boolean(this.file), hdr =>
         hdr.child(
@@ -3007,6 +3012,31 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                     .child("Source"),
                 ),
             )
+            .when(Boolean(this.file && /\.html?$/i.test(this.file)), row =>
+              row.child(
+                h_flex()
+                  .id("files-html-browser-preview-btn")
+                  .px(8)
+                  .h(22)
+                  .gap(4)
+                  .items_center()
+                  .rounded(5)
+                  .cursor_pointer()
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(11.5)
+                  .text_color(t.foreground)
+                  .hover(s => s.bg(t.hover))
+                  .tooltip("在中间内置浏览器中预览此 HTML 文件")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.openHtmlFileInBrowser(this.file);
+                  })
+                  .child(svg("mods/workspace-chrome/monitor.svg").size(12).text_color(t.accent))
+                  .child("Browser"),
+              ),
+            )
             .child(
               this.headerIconButton(
                 t,
@@ -3021,7 +3051,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                 this.moreMenuOpen,
               ),
             )
-            .when(!this.isBinaryImage() && !this.isImagePreviewActive() && (!isMd || !this.mdPreview), row =>
+            .when(!this.centerPreview && !this.isBinaryImage() && !this.isImagePreviewActive() && (!isMd || !this.mdPreview), row =>
               row.child(
                 this.headerIconButton(
                   t,
@@ -3045,7 +3075,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
             ),
         ),
       )
-      .child(
+      .when(!this.centerPreview, bar => bar.child(
         h_flex()
           .flex_none()
           .gap(2)
@@ -3084,7 +3114,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
               !this.rightSidebarCollapsed,
             ),
           ),
-      );
+      ));
   },
 
   renderImagePreview(t) {
@@ -3200,7 +3230,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                 .p(16)
                 .overflow_y_scrollbar()
                 .on_mouse_down("left", (e, cx) => {
-                  if (e.click_count >= 2 && !this.fileTruncated) {
+                  if (e.click_count >= 2 && !this.centerPreview && !this.fileTruncated) {
                     cx.stop_propagation();
                     this.enterEditMode(1, 0, cx);
                   }
