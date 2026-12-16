@@ -1,7 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { loadImagePreview, imagePreviewMethods } from "./image-preview.js";
 import { v_flex, h_flex, EditorState, Input, TextView, HoverCard } from "gpui-base";
-import { exec, readTextFile, writeTextFile, theme, settings, notify, window } from "herdr";
+import { exec, readTextFile, writeTextFile, theme, settings, notify, window, run } from "herdr";
 import { getFileIcon, ICON_PREFIX } from "./icons.js";
 import {
   LANG,
@@ -2891,6 +2891,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
   },
 
   renderUnifiedTopBar(t, range, activeRef) {
+    const compactCollapsed = !this.centerPreview && Boolean(this.previewCollapsed);
     const canBack = this.historyIdx > 0 || Boolean(this.file);
     const canForward = this.historyIdx < this.history.length - 1;
     const isMd = isMarkdownFile(this.file);
@@ -2905,7 +2906,7 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
       .items_center()
       .border_b(1)
       .border_color(t.border)
-      .when(!this.centerPreview, bar => bar.child(
+      .when(!this.centerPreview && !compactCollapsed, bar => bar.child(
         h_flex()
           .flex_none()
           .gap(2)
@@ -2951,8 +2952,8 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
               .child(svg(`${ICON_PREFIX}/codicon-arrow-right.svg`).size(13.5)),
           ),
       ))
-      .child(this.renderBreadcrumbs(t))
-      .when(Boolean(this.file), hdr =>
+      .child(compactCollapsed ? div().flex_1() : this.renderBreadcrumbs(t))
+      .when(Boolean(this.file) && !compactCollapsed, hdr =>
         hdr.child(
           h_flex()
             .flex_none()
@@ -3108,6 +3109,12 @@ find . \\( -name .git -o -name node_modules -o -name .worktree \\) -prune -o -ty
                 ? "Show File Tree / Search Sidebar"
                 : "Hide File Tree / Search Sidebar",
               (_e, cx) => {
+                if (this.previewCollapsed) {
+                  try {
+                    run("layout.hide", { id: "panel" });
+                  } catch {}
+                  return;
+                }
                 this.rightSidebarCollapsed = !this.rightSidebarCollapsed;
                 cx.notify();
               },

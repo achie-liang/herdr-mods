@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const filesMain = read('../mods/ide-files/main.js');
+const filesPreview = read('../mods/ide-files/preview.js');
 const centerSrc = read('../shared/ide-center.js');
 const layout = JSON.parse(read('../layouts/ide-main.json'));
 
@@ -197,3 +198,114 @@ test('centerPreview viewer loads only the latest active file tab with its origin
   for (const task of tasks) await task(cx);
   assert.deepEqual(loads, [['README.md', '/remote/repo', 'devbox', '/cwd']]);
 });
+
+test('ide-files keeps 36px top bar with only Search in Files and Hide Sidebar when preview is collapsed', () => {
+  assert.match(
+    filesMain,
+    /\.child\(this\.renderUnifiedTopBar\(t, range, activeRef\)\)/,
+    'render() must keep rendering unified top bar when previewCollapsed is true',
+  );
+
+  const topBarSource = filesPreview.slice(
+    filesPreview.indexOf('  renderUnifiedTopBar('),
+    filesPreview.indexOf('  renderImagePreview('),
+  );
+  const runCalls = [];
+  const makeEl = () => {
+    const meta = { id: null, h: null, children: [], onClick: null, tooltip: null };
+    const proxy = new Proxy({ _meta: meta }, {
+      get(target, prop, receiver) {
+        if (prop === '_meta') return target._meta;
+        return (...args) => {
+          if (prop === 'id') meta.id = args[0];
+          else if (prop === 'h') meta.h = args[0];
+          else if (prop === 'tooltip') meta.tooltip = args[0];
+          else if (prop === 'on_click') meta.onClick = args[0];
+          else if (prop === 'child' && args[0]) meta.children.push(args[0]);
+          else if (prop === 'children' && Array.isArray(args[0])) meta.children.push(...args[0]);
+          else if (prop === 'when' && args[0]) args[1](receiver);
+          return receiver;
+        };
+      },
+    });
+    return proxy;
+  };
+  const collectIds = (node, out = []) => {
+    const meta = node?._meta;
+    if (!meta) return out;
+    if (meta.id) out.push(meta.id);
+    for (const c of meta.children) collectIds(c, out);
+    return out;
+  };
+  const findById = (node, id) => {
+    const meta = node?._meta;
+    if (!meta) return null;
+    if (meta.id === id) return meta;
+    for (const c of meta.children) {
+      const hit = findById(c, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const view = vm.runInNewContext(`({ ${topBarSource} })`, {
+    h_flex: makeEl,
+    div: makeEl,
+    svg: makeEl,
+    ICON_PREFIX: '',
+    isMarkdownFile: p => Boolean(p && p.endsWith('.md')),
+    imageFileType: () => null,
+    run: (cmd, args) => runCalls.push([cmd, { ...args }]),
+  });
+
+  Object.assign(view, {
+    centerPreview: false,
+    previewCollapsed: true,
+    rightSidebarCollapsed: false,
+    searchMode: false,
+    file: 'docs/README.md',
+    history: [null, 'docs/README.md'],
+    historyIdx: 1,
+    mdPreview: true,
+    moreMenuOpen: false,
+    rawEditor: false,
+    isBinaryImage: () => false,
+    isImagePreviewActive: () => false,
+    renderBreadcrumbs: () => makeEl().id('files-breadcrumbs'),
+    headerIconButton: (_t, id, _icon, tooltip, onClick) =>
+      makeEl().id(id).tooltip(tooltip).on_click(onClick),
+  });
+
+  // Collapsed preview: top bar stays 36px and keeps only Search in Files + Hide Sidebar.
+  const collapsedBar = view.renderUnifiedTopBar({}, null, null);
+  assert.equal(collapsedBar._meta.id, 'files-unified-topbar');
+  assert.equal(collapsedBar._meta.h, 36);
+  assert.deepEqual(collectIds(collapsedBar), [
+    'files-unified-topbar',
+    'files-search-toggle',
+    'files-sidebar-toggle',
+  ]);
+
+  // Clicking Hide Sidebar while preview is collapsed hides the panel instead of leaving a blank pane.
+  const cx = { stop_propagation() {}, notify() {} };
+  findById(collapsedBar, 'files-sidebar-toggle').onClick({}, cx);
+  assert.deepEqual(runCalls, [['layout.hide', { id: 'panel' }]]);
+  assert.equal(view.rightSidebarCollapsed, false);
+
+  // Expanded preview: full navigation, breadcrumbs, file actions, and sidebar toggles render.
+  view.previewCollapsed = false;
+  const expandedBar = view.renderUnifiedTopBar({}, null, null);
+  assert.equal(expandedBar._meta.h, 36);
+  const expandedIds = collectIds(expandedBar);
+  assert.ok(expandedIds.includes('files-nav-back'));
+  assert.ok(expandedIds.includes('files-nav-forward'));
+  assert.ok(expandedIds.includes('files-breadcrumbs'));
+  assert.ok(expandedIds.includes('files-more-menu-btn'));
+  assert.ok(expandedIds.includes('files-search-toggle'));
+  assert.ok(expandedIds.includes('files-sidebar-toggle'));
+
+  // Clicking Hide Sidebar when expanded still toggles rightSidebarCollapsed.
+  findById(expandedBar, 'files-sidebar-toggle').onClick({}, cx);
+  assert.equal(view.rightSidebarCollapsed, true);
+});
+

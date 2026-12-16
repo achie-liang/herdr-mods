@@ -124,6 +124,10 @@ if command -v herdr-app >/dev/null 2>&1; then
   for mod in "${MODS[@]}"; do
     herdr-app check "$APP_HOME/mods/$mod"
   done
+  # Bounce through main when ide-main is already active so multi-instance mods (e.g. ide-files) reload every copy.
+  if herdr-app status 2>/dev/null | grep -q '"layout"[[:space:]]*:[[:space:]]*"ide-main"'; then
+    herdr-app do layout.switch '{"name":"main"}' >/dev/null || true
+  fi
   herdr-app do layout.switch '{"name":"ide-main"}'
 fi
 
