@@ -4,6 +4,7 @@ import { openOverlay, closeOverlay, props, theme, notify } from 'herdr';
 import { formatCode, remainingTime, connectionLabel } from './connection-state.js';
 import { popoverAnchor } from './popup-layout.js';
 import { bundledExtensionDir } from './format.js';
+import { openBrowserTab } from './ide-center.js';
 import { exec } from 'herdr';
 
 function button(t, id, label, action, primary = false, danger = false, disabled = false) {
@@ -64,12 +65,16 @@ export const securityMethods = {
   },
   renderConnectionPill(t) {
     const label = connectionLabel(this.bridgeOnline, this.extStatus);
-    return h_flex().id('review-connection-pill').h(24).px(8).gap(6).flex_none().rounded(12)
+    const connected = Boolean(this.extStatus?.connected && this.bridgeOnline);
+    const showDot = !this.bridgeOnline || Boolean(this.extStatus?.installed);
+    return h_flex().id('review-connection-pill').h(24).px(8).gap(5).flex_none().rounded(12)
       .bg(t.surface).border(1).border_color(t.border).items_center().text_size(11).text_color(t.muted)
-      .hover(s => s.bg(t.hover)).tooltip('浏览器连接设置')
+      .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip('Chrome 扩展连接与配对设置（可选外部浏览器标注模式）')
       .on_mouse_down('left', (e,cx) => { cx.stop_propagation(); this.openConnectionDialog('menu',e); })
-      .child(div().size(6).rounded(3).bg(this.extStatus?.connected && this.bridgeOnline ? t.done : t.dim))
-      .child(label);
+      .when(showDot, el =>
+        el.child(div().size(6).rounded(3).bg(!this.bridgeOnline ? t.blocked : connected ? t.done : t.dim)))
+      .child(label)
+      .child(div().text_size(9.5).text_color(t.dim).child('▾'));
   },
   renderSecurityDialog(cx) {
     const t = theme();
@@ -120,16 +125,18 @@ export const securityMethods = {
       .when(Boolean(this.pairError),el => el.child(div().px(10).py(6).text_size(11).text_color(t.blocked).child(this.pairError)));
   },
   renderConnectionEmpty(t) {
-    const paired = this.extStatus?.installed;
-    return v_flex().flex_1().min_h(0).p(28).items_center().justify_center().gap(18)
+    const paired = Boolean(this.extStatus?.installed);
+    const connected = Boolean(this.extStatus?.connected && this.bridgeOnline);
+    return v_flex().flex_1().min_h(0).p(28).items_center().justify_center().gap(16)
       .child(div().size(52).rounded(14).bg(t.selected).flex().items_center().justify_center()
         .child(svg('mods/ide-review/review.svg').size(25).text_color(t.accent)))
-      .child(title(t,paired ? '开始一次页面走查' : '把页面反馈带回 Herdr'))
-      .child(div().max_w(350).text_center().text_size(12).text_color(t.muted)
-        .child(paired ? '在 Chrome 点击插件图标，选择页面元素并添加意见。标注和截图会出现在这里。' : '连接 Chrome 插件，直接标注页面元素、区域和源码位置。'))
-      .child(h_flex().gap(8)
-        .when(!paired,el => el.child(button(t,'empty-connect','连接浏览器',(_cx,e) => this.openConnectionDialog('menu',e),true)))
-        .child(button(t,'empty-install',this.installingExt ? '正在安装 / 更新…' : '安装 / 更新插件',cx => this.installChromeExt(cx),false,false,this.installingExt)))
-      .child(div().max_w(350).text_center().text_size(11).text_color(t.dim).child('标注仅暂存 · 发送前预览确认 · 不会自动执行 Agent'));
+      .child(title(t,'开始一次页面走查'))
+      .child(div().max_w(360).text_center().text_size(12).text_color(t.muted)
+        .child('默认在中间区域打开内置浏览器，点击「✦ 标注」(⇧⌥A) 即可点选元素或框选截图；也可以继续使用 Chrome 插件标注外部浏览器页面。'))
+      .child(h_flex().gap(8).flex_wrap().justify_center()
+        .child(button(t,'empty-open-browser','打开内置浏览器',() => { openBrowserTab(); },true))
+        .child(button(t,'empty-connect',connected ? 'Chrome 已连接 · 设置' : paired ? 'Chrome 插件设置' : '连接 Chrome 插件',(_cx,e) => this.openConnectionDialog('menu',e),false)))
+      .child(div().max_w(360).text_center().text_size(11).text_color(t.dim)
+        .child('标注自动同步到此面板 · 发送前预览确认 · 不会自动执行 Agent'));
   },
 };

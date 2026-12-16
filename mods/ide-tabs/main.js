@@ -8,6 +8,7 @@ import {
   theme,
   window,
   shared,
+  setShared,
   layout,
   settings,
   exec,
@@ -22,6 +23,15 @@ import {
   annotationsDir,
   currentWorkspaceContext,
 } from "./format.js";
+import {
+  getCenterState,
+  focusContentTab,
+  closeContentTab,
+  closeActiveCenterTab,
+  showCenterTerminal,
+  syncCenterStageLayout,
+  browserTabTitle,
+} from "./ide-center.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -41,6 +51,9 @@ export default class IdeTabs extends View {
     this.bridgeError = null;
     this.lastContextKey = "";
     this.watchingAnnotations = false;
+    this.lastCenterSpace = null;
+    this.lastNativeTabId = null;
+    this.lastCenterRev = -1;
 
     cx.spawn(async cx => {
       for (;;) {
@@ -48,6 +61,10 @@ export default class IdeTabs extends View {
         if (!cmd) continue;
         if (cmd === "toggle_review" || cmd === "toggle_annotate") {
           this.togglePanel("review");
+        } else if (cmd === "close_active") {
+          if (!closeActiveCenterTab()) {
+            run("tab.close");
+          }
         }
         cx.notify();
       }
@@ -144,6 +161,13 @@ export default class IdeTabs extends View {
     if (on) {
       run("layout.hide", { id: "panel" });
     } else {
+      if (id !== "files") {
+        const saved = Number(shared("ide.files.saved_panel_width"));
+        if (saved >= 400 && (panel?.size?.px ?? 680) < 400) {
+          setShared("ide.files.saved_panel_width", null);
+          run("layout.resize", { id: "panel", px: saved });
+        }
+      }
       run("layout.select", { stack: "panel-body", child: id });
       run("layout.show", { id: "panel" });
     }
@@ -186,10 +210,43 @@ export default class IdeTabs extends View {
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
-    if (selected !== this.selected || active !== this.selectedIndex) {
-      this.selected = selected;
-      this.selectedIndex = active;
-      if (active >= 0) this.scroll.scroll_to_item(active);
+    let center = getCenterState(space?.id);
+    if (!checking() && space?.id) {
+      if (this.lastCenterSpace !== space.id) {
+        this.lastCenterSpace = space.id;
+        this.lastNativeTabId = selected ?? null;
+        this.lastCenterRev = center.rev;
+        syncCenterStageLayout(space.id);
+      } else if (selected && this.lastNativeTabId && selected !== this.lastNativeTabId) {
+        // Explicit terminal/agent switch (Cmd+T, Cmd+1..9, sidebar agent click) returns to terminal.
+        this.lastNativeTabId = selected;
+        if (center.centerView !== "terminal") {
+          center = showCenterTerminal(space.id);
+        }
+        this.lastCenterRev = center.rev;
+      } else {
+        this.lastNativeTabId = selected ?? null;
+        if (center.rev !== this.lastCenterRev) {
+          this.lastCenterRev = center.rev;
+          syncCenterStageLayout(space.id);
+        }
+      }
+    }
+
+    const contentTabs = center.contentTabs;
+    const activeContentIdx = contentTabs.findIndex(
+      tab => tab.id === center.contentTabId && tab.kind === center.centerView,
+    );
+    const scrollIdx =
+      activeContentIdx >= 0
+        ? shown.length + 2 + activeContentIdx
+        : active;
+    const activeScrollKey =
+      activeContentIdx >= 0 ? center.contentTabId : selected;
+    if (activeScrollKey !== this.selected || scrollIdx !== this.selectedIndex) {
+      this.selected = activeScrollKey;
+      this.selectedIndex = scrollIdx;
+      if (scrollIdx >= 0) this.scroll.scroll_to_item(scrollIdx);
     }
     if (!checking()) this.syncAnnotationContext();
 
@@ -214,6 +271,7 @@ export default class IdeTabs extends View {
         panes().find(p => p.tab === c.id && p.program?.agent)?.program ??
         panes().find(p => p.tab === c.id)?.program;
       const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const isSelected = Boolean(c.active && center.centerView === "terminal");
       return h_flex()
         .id(`tab-${c.id}`)
         .h(29)
@@ -223,16 +281,16 @@ export default class IdeTabs extends View {
         .items_center()
         .flex_none()
         .text_size(12.8)
-        .when(i <= active, el =>
+        .when(i <= scrollIdx, el =>
           el.on_size_change((_size, cx) => {
-            this.scroll.scroll_to_item(active);
+            if (scrollIdx >= 0) this.scroll.scroll_to_item(scrollIdx);
             cx.notify();
           }),
         )
         .border(1)
-        .border_color(c.active ? t.border : t.chrome)
-        .bg(c.active ? t.raised : t.chrome)
-        .text_color(c.active ? t.foreground : t.muted)
+        .border_color(isSelected ? t.border : t.chrome)
+        .bg(isSelected ? t.raised : t.chrome)
+        .text_color(isSelected ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
         .on_mouse_down("left", (e, cx) => {
           cx.stop_propagation();
@@ -248,6 +306,7 @@ export default class IdeTabs extends View {
               index: space.tabs.findIndex(x => x.id === c.id) + 1,
             });
           } else {
+            showCenterTerminal(space?.id);
             run("tab.select", { id: c.id });
           }
         })
@@ -285,7 +344,7 @@ export default class IdeTabs extends View {
         .when(c.status === "blocked" || c.status === "done", el =>
           el.child(div().size(6).rounded(3).bg(t[c.status])),
         )
-        .when(c.active, el =>
+        .when(isSelected, el =>
           el.child(
             div()
               .id(`close-${c.id}`)
@@ -297,6 +356,61 @@ export default class IdeTabs extends View {
               })
               .child(svg("mods/pane/close.svg").size(12)),
           ),
+        );
+    };
+
+    const browserPage = shared("ide.browser.page");
+    const contentTabItem = tab => {
+      const isSelected = center.centerView === tab.kind && center.contentTabId === tab.id;
+      const isBrowser = tab.kind === "browser";
+      const label = isBrowser
+        ? browserTabTitle(tab, browserPage)
+        : tab.title || tab.file?.path?.split("/").at(-1) || "File";
+      const tip = isBrowser
+        ? tab.htmlFile?.path || (browserPage?.key === tab.id ? browserPage.url : tab.url) || "内置浏览器"
+        : tab.file?.path || label;
+      const icon = isBrowser
+        ? "mods/workspace-chrome/monitor.svg"
+        : "mods/workspace-chrome/file-text.svg";
+      return h_flex()
+        .id(`center-tab-${tab.id}`)
+        .h(29)
+        .px(9)
+        .gap(6)
+        .rounded(7)
+        .items_center()
+        .flex_none()
+        .max_w(180)
+        .text_size(12.2)
+        .border(1)
+        .border_color(isSelected ? t.border : t.chrome)
+        .bg(isSelected ? t.raised : t.chrome)
+        .text_color(isSelected ? t.foreground : t.muted)
+        .hover(s => s.bg(t.hover))
+        .tooltip(tip)
+        .on_mouse_down("left", stop)
+        .on_click(() => focusContentTab(tab.id, space?.id))
+        .child(
+          svg(icon)
+            .size(13)
+            .flex_none()
+            .text_color(isSelected ? t.accent : t.muted),
+        )
+        .child(div().min_w(0).truncate().child(label))
+        .child(
+          div()
+            .id(`center-tab-close-${tab.id}`)
+            .px(2)
+            .flex_none()
+            .text_color(t.dim)
+            .hover(s => s.text_color(t.foreground))
+            .tooltip(`关闭 ${label} (⌘W)`)
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              closeContentTab(tab.id, space?.id);
+            })
+            .child(svg("mods/pane/close.svg").size(11)),
         );
     };
 
@@ -382,17 +496,30 @@ export default class IdeTabs extends View {
           .overflow_x_scrollbar()
           .track_scroll(this.scroll)
           .on_size_change((_size, cx) => {
-            if (active >= 0) {
-              this.scroll.scroll_to_item(active);
+            if (scrollIdx >= 0) {
+              this.scroll.scroll_to_item(scrollIdx);
               cx.notify();
             }
           })
-          .children(shown.map(item)),
-      )
-      .child(
-        button("tab-new", "+", () =>
-          openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }),
-        ),
+          .children(shown.map(item))
+          .child(
+            button("tab-new", "+", () =>
+              openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }),
+            ),
+          )
+          .when(contentTabs.length > 0, el =>
+            el
+              .child(
+                div()
+                  .id("center-tab-divider")
+                  .w(1)
+                  .h(18)
+                  .mx(3)
+                  .flex_none()
+                  .bg(t.border),
+              )
+              .children(contentTabs.map(contentTabItem)),
+          ),
       )
       .when(enabled.includes("files"), el =>
         el.child(panelButton("files", "Files", "mods/files/file.svg")),

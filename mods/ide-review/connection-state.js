@@ -8,5 +8,5 @@ export function remainingTime(expiresAt, now = Date.now()) {
 export function connectionLabel(online, status) {
   if (!online) return '服务未连接';
   if (status?.connected) return 'Chrome 已连接';
-  return status?.installed ? '已配对 · 离线' : '浏览器未连接';
+  return status?.installed ? 'Chrome 离线' : 'Chrome 插件';
 }
