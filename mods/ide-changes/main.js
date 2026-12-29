@@ -33,6 +33,19 @@ import {
   inspectRepoAllVsBase,
   inspectCommitFiles,
 } from "./git.js";
+import {
+  TREE_ROW_H,
+  TREE_PAD_Y,
+  parseFilterTokens,
+  matchesFileFilter,
+  buildRepoChangeTree,
+  collectTreeFolderKeys,
+  buildChangesTreeData,
+  getOrderedFilesFromTreeData,
+  flattenChangesTreeRows,
+  computeVirtualWindow,
+  computeScrollIntoView,
+} from "./tree.js";
 
 const STORAGE_KEY = "ide-changes.saved";
 const COMMITS_HEIGHT_KEY = "ide-changes.commits-height";
@@ -57,61 +70,6 @@ const GIT_DOT_COLOR = {
   D: "#c25a62",
   C: "#c25a62",
 };
-
-const STATUS_PRIORITY = { C: 5, D: 4, M: 3, A: 2, U: 1 };
-
-function buildRepoChangeTree(files, repoPrefix = "") {
-  const root = { folders: new Map(), files: [] };
-  for (const f of files) {
-    const parts = f.path.split("/").filter(Boolean);
-    const fileName = parts.pop() || f.path;
-    let cur = root;
-    let curPath = repoPrefix;
-    for (const seg of parts) {
-      curPath = curPath ? `${curPath}/${seg}` : seg;
-      let sub = cur.folders.get(seg);
-      if (!sub) {
-        sub = {
-          name: seg,
-          key: curPath,
-          mark: f.status,
-          hasUncommitted: Boolean(f.uncommitted),
-          folders: new Map(),
-          files: [],
-        };
-        cur.folders.set(seg, sub);
-      } else {
-        if ((STATUS_PRIORITY[f.status] ?? 0) > (STATUS_PRIORITY[sub.mark] ?? 0)) {
-          sub.mark = f.status;
-        }
-        if (f.uncommitted) sub.hasUncommitted = true;
-      }
-      cur = sub;
-    }
-    cur.files.push({ ...f, name: fileName });
-  }
-  return root;
-}
-
-function collectTreeFolderKeys(node, out = []) {
-  for (const sub of node.folders.values()) {
-    out.push(sub.key);
-    collectTreeFolderKeys(sub, out);
-  }
-  return out;
-}
-
-function collectTreeOrderedFiles(node, out = []) {
-  const folders = [...node.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
-  for (const sub of folders) {
-    collectTreeOrderedFiles(sub, out);
-  }
-  const files = [...node.files].sort((a, b) => a.name.localeCompare(b.name));
-  for (const f of files) {
-    out.push(f);
-  }
-  return out;
-}
 
 export default class IdeChanges extends View {
   init(_props, cx) {
@@ -175,6 +133,12 @@ export default class IdeChanges extends View {
     this.diffScroll = 0;
     this.diffViewHeight = 480;
     this.diffScrollbarDrag = false;
+    this.treeScroll = 0;
+    this.treeViewHeight = 360;
+    this.treeScrollbarDrag = null;
+    this.treeFoldVersion = 0;
+    this.treeDataCache = null;
+    this.flatRowsCache = null;
     this.message = "";
     this.filterQuery = "";
     this.filterFocused = false;
@@ -189,6 +153,7 @@ export default class IdeChanges extends View {
     this.filterInput = InputState.new({ placeholder: "Filter files… (⌘F)" });
     this.filterInput.on("change", (_e, cx) => {
       this.filterQuery = this.filterInput.value();
+      this.treeScroll = 0;
       this.syncFilteredSelection(cx);
       cx.notify();
     });
@@ -363,6 +328,7 @@ export default class IdeChanges extends View {
     this.groups = nextGroups;
     this.files = nextFiles;
     this.limited = nextLimited;
+    this.getFlatTreeRows();
 
     const prevOpen = this.open;
     if (this.open && !nextFiles.some(f => f.id === this.open)) {
@@ -418,6 +384,7 @@ export default class IdeChanges extends View {
     this.closed = false;
     this.open = null;
     this.diffScroll = 0;
+    this.treeScroll = 0;
     this.setLines([]);
     this.applyActiveView(cx, this.context, { spawnLoad: true, forceLoad: true, resetHistory: true });
     cx.notify();
@@ -435,6 +402,7 @@ export default class IdeChanges extends View {
     this.closed = false;
     this.open = null;
     this.diffScroll = 0;
+    this.treeScroll = 0;
     this.setLines([]);
     this.applyActiveView(cx, this.context, { spawnLoad: true, forceLoad: true, resetHistory: true });
     cx.notify();
@@ -452,6 +420,7 @@ export default class IdeChanges extends View {
     this.closed = false;
     this.open = null;
     this.diffScroll = 0;
+    this.treeScroll = 0;
     this.setLines([]);
     this.note = null;
 
@@ -528,6 +497,7 @@ export default class IdeChanges extends View {
     this.history = [];
     this.historyIdx = -1;
     this.diffScroll = 0;
+    this.treeScroll = 0;
     this.setLines([]);
     this.note = null;
     this.error = null;
@@ -601,20 +571,89 @@ export default class IdeChanges extends View {
     cx.notify();
   }
 
+  getTreeData() {
+    const query = this.filterQuery || "";
+    const cache = this.treeDataCache;
+    if (
+      cache &&
+      cache.files === this.files &&
+      cache.groups === this.groups &&
+      cache.multiRepo === this.multiRepo &&
+      cache.query === query
+    ) {
+      return cache.data;
+    }
+    const data = buildChangesTreeData({
+      multiRepo: this.multiRepo,
+      files: this.files,
+      groups: this.groups,
+      filterQuery: query,
+    });
+    this.treeDataCache = {
+      files: this.files,
+      groups: this.groups,
+      multiRepo: this.multiRepo,
+      query,
+      data,
+    };
+    this.flatRowsCache = null;
+    return data;
+  }
+
+  getFlatTreeRows() {
+    const treeData = this.getTreeData();
+    const cache = this.flatRowsCache;
+    if (
+      cache &&
+      cache.treeData === treeData &&
+      cache.multiRepo === this.multiRepo &&
+      cache.foldedGroups === this.foldedGroups &&
+      cache.collapsedFolders === this.collapsedFolders &&
+      cache.foldVersion === this.treeFoldVersion &&
+      cache.limited === Boolean(this.limited)
+    ) {
+      return cache.rows;
+    }
+    const rows = flattenChangesTreeRows({
+      multiRepo: this.multiRepo,
+      treeData,
+      foldedGroups: this.foldedGroups,
+      collapsedFolders: this.collapsedFolders,
+      limited: Boolean(this.limited),
+    });
+    this.flatRowsCache = {
+      treeData,
+      multiRepo: this.multiRepo,
+      foldedGroups: this.foldedGroups,
+      collapsedFolders: this.collapsedFolders,
+      foldVersion: this.treeFoldVersion,
+      limited: Boolean(this.limited),
+      rows,
+    };
+    return rows;
+  }
+
+  scrollTreeRowIntoView(rowKey) {
+    const rows = this.getFlatTreeRows();
+    const idx = rows.findIndex(r => r.key === rowKey);
+    if (idx < 0) return;
+    this.treeScroll = computeScrollIntoView(
+      idx,
+      rows.length,
+      TREE_ROW_H,
+      this.treeScroll,
+      this.treeViewHeight,
+      TREE_PAD_Y,
+    );
+  }
+
+  hasMatchingFiles() {
+    if (!this.filterQuery.trim()) return this.files.length > 0;
+    return this.getTreeData().matchedCount > 0;
+  }
+
   orderedFiles() {
-    const hasFilter = Boolean(this.filterQuery.trim());
-    const out = [];
-    if (!this.multiRepo) {
-      const tree = buildRepoChangeTree(this.filteredFiles(), "");
-      return collectTreeOrderedFiles(tree, out);
-    }
-    for (const g of this.groups) {
-      const groupFiles = hasFilter ? g.files.filter(f => this.matchesFilter(f)) : g.files;
-      if (hasFilter && groupFiles.length === 0) continue;
-      const tree = buildRepoChangeTree(groupFiles, g.repoRel);
-      collectTreeOrderedFiles(tree, out);
-    }
-    return out;
+    return getOrderedFilesFromTreeData(this.getTreeData());
   }
 
   stepChangedFile(delta, cx) {
@@ -635,6 +674,7 @@ export default class IdeChanges extends View {
       const folderKey = [target.repoRel, ...parts].filter(Boolean).join("/");
       this.revealFolderInChangesTree(folderKey, target.repoRel || "", cx);
     }
+    this.scrollTreeRowIntoView(`file:${target.id}`);
     this.pick(target.id, cx);
   }
 
@@ -649,13 +689,20 @@ export default class IdeChanges extends View {
       acc = acc ? `${acc}/${s}` : s;
       this.collapsedFolders.delete(acc);
     }
+    this.treeFoldVersion++;
+    this.scrollTreeRowIntoView(`dir:${folderKey}`);
     this.persistState();
     cx.notify();
   }
 
   collapseAll(cx) {
     const allFolderKeys = [];
-    if (this.multiRepo) {
+    if (!this.filterQuery.trim()) {
+      const { repoTrees } = this.getTreeData();
+      for (const entry of repoTrees) {
+        collectTreeFolderKeys(entry.tree, allFolderKeys);
+      }
+    } else if (this.multiRepo) {
       for (const g of this.groups) {
         const tree = buildRepoChangeTree(g.files, g.repoRel);
         collectTreeFolderKeys(tree, allFolderKeys);
@@ -678,21 +725,20 @@ export default class IdeChanges extends View {
       this.collapsedFolders.clear();
       this.foldedGroups.clear();
     }
+    this.treeFoldVersion++;
+    this.treeScroll = 0;
     this.persistState();
     cx.notify();
   }
 
   matchesFilter(file) {
-    const q = (this.filterQuery || "").trim().toLowerCase();
-    if (!q) return true;
-    const target = `${file.repoRel ? file.repoRel + "/" : ""}${file.path}`.toLowerCase();
-    const tokens = q.split(/\s+/).filter(Boolean);
-    return tokens.every(tok => target.includes(tok));
+    return matchesFileFilter(file, parseFilterTokens(this.filterQuery));
   }
 
   filteredFiles() {
     if (!this.filterQuery.trim()) return this.files;
-    return this.files.filter(f => this.matchesFilter(f));
+    const tokens = parseFilterTokens(this.filterQuery);
+    return this.files.filter(f => matchesFileFilter(f, tokens));
   }
 
   syncFilteredSelection(cx) {
@@ -705,6 +751,7 @@ export default class IdeChanges extends View {
 
   clearFilter(cx) {
     this.filterQuery = "";
+    this.treeScroll = 0;
     try {
       this.filterInput.set_value("");
     } catch {}
@@ -793,6 +840,8 @@ export default class IdeChanges extends View {
       this.on = on;
       this.foldedGroups = new Set(saved?.foldedGroups);
       this.collapsedFolders = new Set(saved?.collapsedFolders);
+      this.treeFoldVersion++;
+      this.treeScroll = 0;
       this.files = [];
       this.groups = [];
       this.multiRepo = false;
@@ -1193,6 +1242,7 @@ export default class IdeChanges extends View {
     this.activeRepoRel = repoRel;
     if (this.foldedGroups.has(repoRel)) this.foldedGroups.delete(repoRel);
     else this.foldedGroups.add(repoRel);
+    this.treeFoldVersion++;
     this.persistState();
     cx.notify();
   }
@@ -1203,6 +1253,7 @@ export default class IdeChanges extends View {
     } else {
       this.collapsedFolders.add(folderKey);
     }
+    this.treeFoldVersion++;
     this.persistState();
     cx.notify();
   }
@@ -1315,6 +1366,8 @@ export default class IdeChanges extends View {
             this.activeRepoRoot = repoRoot;
             this.activeRepoRel = repoRel;
             this.foldedGroups.delete(repoRel);
+            this.treeFoldVersion++;
+            this.scrollTreeRowIntoView(`group:${repoRel}`);
             this.persistState();
             cx.notify();
           })
@@ -1401,8 +1454,7 @@ export default class IdeChanges extends View {
   }
 
   renderUnifiedTopBar(t) {
-    const ordered = this.orderedFiles();
-    const canStep = ordered.length > 0;
+    const canStep = this.hasMatchingFiles();
 
     return h_flex()
       .id("changes-unified-topbar")
@@ -1801,16 +1853,18 @@ export default class IdeChanges extends View {
     return guides;
   }
 
-  renderTreeFolderRow(sub, depth, open, t) {
+  renderTreeFolderRow(sub, depth, open, topPx, rightPad, t) {
     const mergedView = this.isBranchMergedView();
     const showVibrant = !mergedView || sub.hasUncommitted;
     const labelColor =
       showVibrant && sub.mark ? (GIT_COLOR[sub.mark] ?? t.foreground) : t.foreground;
     return h_flex()
       .id(`change-dir-${sub.key}`)
-      .h(24)
-      .flex_none()
-      .mx(4)
+      .absolute()
+      .left(4)
+      .right(rightPad)
+      .top(topPx)
+      .h(TREE_ROW_H)
       .pl(6)
       .pr(8)
       .rounded(5)
@@ -1854,7 +1908,7 @@ export default class IdeChanges extends View {
       );
   }
 
-  renderTreeFileRow(f, depth, t) {
+  renderTreeFileRow(f, depth, topPx, rightPad, t) {
     const isSelected = this.open === f.id;
     const fileIcon = getFileIcon(f.name);
     const mergedView = this.isBranchMergedView();
@@ -1866,9 +1920,11 @@ export default class IdeChanges extends View {
 
     return h_flex()
       .id(`change-${f.id}`)
-      .h(24)
-      .flex_none()
-      .mx(4)
+      .absolute()
+      .left(4)
+      .right(rightPad)
+      .top(topPx)
+      .h(TREE_ROW_H)
       .pl(6)
       .pr(8)
       .rounded(5)
@@ -1943,106 +1999,211 @@ export default class IdeChanges extends View {
       );
   }
 
-  renderTreeNodes(node, depth, hasFilter, out, t) {
-    const folders = [...node.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
-    for (const sub of folders) {
-      const open = hasFilter || !this.collapsedFolders.has(sub.key);
-      out.push(this.renderTreeFolderRow(sub, depth, open, t));
-      if (open) {
-        this.renderTreeNodes(sub, depth + 1, hasFilter, out, t);
-      }
-    }
-    const files = [...node.files].sort((a, b) => a.name.localeCompare(b.name));
-    for (const f of files) {
-      out.push(this.renderTreeFileRow(f, depth, t));
-    }
+  renderTreeGroupRow(row, topPx, rightPad, t) {
+    const g = row.group;
+    const isTarget = this.activeRepoRoot === g.repoRoot;
+    return h_flex()
+      .id(`change-group-${g.repoRel}`)
+      .absolute()
+      .left(4)
+      .right(rightPad)
+      .top(topPx)
+      .h(TREE_ROW_H)
+      .pl(6)
+      .pr(8)
+      .rounded(5)
+      .items_center()
+      .cursor_pointer()
+      .when(isTarget, el => el.bg(t.raised))
+      .hover(s => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.contextMenu = null;
+        this.toggleGroup(g.repoRel, g.repoRoot, cx);
+      })
+      .on_mouse_down("right", () => {
+        this.pendingMenu = this.buildEntryMenuItems(g.repoRel, true);
+      })
+      .child(
+        div()
+          .w(16)
+          .h_full()
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .mr(5)
+          .child(
+            svg(`${ICON_PREFIX}/codicon-chevron-${row.folded ? "right" : "down"}.svg`)
+              .size(13)
+              .flex_none()
+              .text_color(t.muted),
+          ),
+      )
+      .child(
+        div()
+          .flex_none()
+          .mr(6)
+          .text_size(12.5)
+          .font_medium()
+          .text_color(t.foreground)
+          .child(g.repoRel),
+      )
+      .when(Boolean(g.branch), el => el.child(renderGitBranchSubtitle(g.branch, t)))
+      .when(!g.branch, el => el.child(div().flex_1()))
+      .child(
+        div()
+          .flex_none()
+          .ml(4)
+          .px(4)
+          .rounded(3)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .text_size(10)
+          .text_color(t.muted)
+          .child(row.hasFilter ? `${row.matchedCount}/${row.totalCount}` : `${row.totalCount}`),
+      );
   }
 
-  renderTreeItems(t) {
-    const hasFilter = Boolean(this.filterQuery.trim());
-    const out = [];
+  renderTreeRow(row, topPx, rightPad, t) {
+    if (row.kind === "group") {
+      return this.renderTreeGroupRow(row, topPx, rightPad, t);
+    }
+    if (row.kind === "folder") {
+      return this.renderTreeFolderRow(row.folder, row.depth, row.open, topPx, rightPad, t);
+    }
+    if (row.kind === "file") {
+      return this.renderTreeFileRow(row.file, row.depth, topPx, rightPad, t);
+    }
+    return h_flex()
+      .id("changes-tree-limited")
+      .absolute()
+      .left(4)
+      .right(rightPad)
+      .top(topPx)
+      .h(TREE_ROW_H)
+      .px(8)
+      .items_center()
+      .text_size(11)
+      .text_color(t.dim)
+      .child("Showing first 1,000 changed files");
+  }
 
-    if (!this.multiRepo) {
-      const matched = this.filteredFiles();
-      const tree = buildRepoChangeTree(matched, "");
-      this.renderTreeNodes(tree, 0, hasFilter, out, t);
-      return out;
+  renderChangesTree(t) {
+    const flatRows = this.getFlatTreeRows();
+    const totalRows = flatRows.length;
+    const win = computeVirtualWindow(
+      totalRows,
+      TREE_ROW_H,
+      this.treeScroll,
+      this.treeViewHeight,
+      4,
+      TREE_PAD_Y,
+    );
+    this.treeScroll = win.scroll;
+
+    const rightPad = win.maxScroll > 0 ? 12 : 4;
+    const visibleRows = [];
+    for (let idx = win.startIdx; idx < win.endIdx; idx++) {
+      const row = flatRows[idx];
+      if (!row) continue;
+      const topPx = idx * TREE_ROW_H - win.scroll + TREE_PAD_Y;
+      visibleRows.push(this.renderTreeRow(row, topPx, rightPad, t));
     }
 
-    for (const g of this.groups) {
-      const groupFiles = hasFilter ? g.files.filter(f => this.matchesFilter(f)) : g.files;
-      if (hasFilter && groupFiles.length === 0) continue;
-      const folded = !hasFilter && this.foldedGroups.has(g.repoRel);
-      const isTarget = this.activeRepoRoot === g.repoRoot;
-
-      out.push(
-        h_flex()
-          .id(`change-group-${g.repoRel}`)
-          .h(24)
-          .flex_none()
-          .mx(4)
-          .pl(6)
-          .pr(8)
-          .rounded(5)
-          .items_center()
-          .cursor_pointer()
-          .when(isTarget, el => el.bg(t.raised))
-          .hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => {
-            this.contextMenu = null;
-            this.toggleGroup(g.repoRel, g.repoRoot, cx);
-          })
-          .on_mouse_down("right", () => {
-            this.pendingMenu = this.buildEntryMenuItems(g.repoRel, true);
-          })
-          .child(
-            div()
-              .w(16)
-              .h_full()
-              .flex_none()
-              .flex()
-              .items_center()
-              .justify_center()
-              .mr(5)
-              .child(
-                svg(`${ICON_PREFIX}/codicon-chevron-${folded ? "right" : "down"}.svg`)
-                  .size(13)
-                  .flex_none()
-                  .text_color(t.muted),
-              ),
-          )
-          .child(
-            div()
-              .flex_none()
-              .mr(6)
-              .text_size(12.5)
-              .font_medium()
-              .text_color(t.foreground)
-              .child(g.repoRel),
-          )
-          .when(Boolean(g.branch), el => el.child(renderGitBranchSubtitle(g.branch, t)))
-          .when(!g.branch, el => el.child(div().flex_1()))
-          .child(
-            div()
-              .flex_none()
-              .ml(4)
-              .px(4)
-              .rounded(3)
-              .bg(t.raised)
-              .border_1()
-              .border_color(t.border)
-              .text_size(10)
-              .text_color(t.muted)
-              .child(hasFilter ? `${groupFiles.length}/${g.files.length}` : `${g.files.length}`),
-          ),
+    return div()
+      .id("changes-tree")
+      .flex_1()
+      .min_h(0)
+      .relative()
+      .overflow_hidden()
+      .on_size_change((size, cx) => {
+        if (size.height > 0 && Math.abs((this.treeViewHeight || 0) - size.height) > 1) {
+          this.treeViewHeight = size.height;
+          cx.notify();
+        }
+      })
+      .on_scroll_wheel((e, cx) => {
+        if (win.maxScroll <= 0) return;
+        this.treeScroll = Math.max(0, Math.min(win.maxScroll, this.treeScroll - e.delta.y));
+        cx.notify();
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.treeScrollbarDrag) {
+          this.treeScrollbarDrag = null;
+          cx.notify();
+        }
+      })
+      .children(visibleRows)
+      .when(win.maxScroll > 0, el =>
+        el.child(
+          div()
+            .id("changes-tree-scrollbar")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(10)
+            .cursor_pointer()
+            .on_mouse_down("left", (e, cx) => {
+              cx.stop_propagation();
+              const y = Math.max(0, Math.min(win.viewH, e.local_position?.y ?? 0));
+              const trackH = Math.max(1, win.viewH - win.thumbH);
+              const ratio = Math.max(0, Math.min(1, (y - win.thumbH / 2) / trackH));
+              this.treeScroll = Math.round(ratio * win.maxScroll);
+              this.treeScrollbarDrag = {
+                startY: e.position?.y ?? 0,
+                startScroll: this.treeScroll,
+                maxScroll: win.maxScroll,
+                trackH,
+              };
+              cx.notify();
+            })
+            .on_mouse_up("left", (_e, cx) => {
+              cx.stop_propagation();
+              this.treeScrollbarDrag = null;
+              cx.notify();
+            })
+            .child(
+              div()
+                .absolute()
+                .right(2)
+                .w(6)
+                .top(win.thumbTop)
+                .h(win.thumbH)
+                .rounded(3)
+                .bg(t.border)
+                .opacity(0.75),
+            ),
+        ),
+      )
+      .when(!this.files.length, e =>
+        e.child(
+          div()
+            .p(8)
+            .text_size(12)
+            .text_color(t.dim)
+            .child(
+              this.error ||
+                (this.loading || this.commitLoading
+                  ? "Loading changes…"
+                  : this.selectedCommitId
+                    ? "No file changes in this commit"
+                    : this.root
+                      ? "No uncommitted changes"
+                      : "No folder"),
+            ),
+        ),
+      )
+      .when(this.files.length > 0 && !totalRows, e =>
+        e.child(
+          div()
+            .p(8)
+            .text_size(12)
+            .text_color(t.dim)
+            .child(`No changed files matching "${this.filterQuery}"`),
+        ),
       );
-
-      if (!folded) {
-        const tree = buildRepoChangeTree(groupFiles, g.repoRel);
-        this.renderTreeNodes(tree, 1, hasFilter, out, t);
-      }
-    }
-    return out;
   }
 
   renderWorktreeDropdownMenu(t, baseRootName) {
@@ -2432,7 +2593,6 @@ export default class IdeChanges extends View {
       ? (this.wtFeatures || []).find(f => f.relPath === this.selectedFeature)
       : null;
     const hasFilter = Boolean(this.filterQuery.trim());
-    const treeItems = this.renderTreeItems(t);
     const commitsSection = this.renderCommitsSection(t);
     const showCommitBox =
       this.commits.length === 0 || (!this.selectedCommitId && this.workingFiles.length > 0);
@@ -2643,52 +2803,8 @@ export default class IdeChanges extends View {
       )
       // 2.5 Branch Commits vs Default Branch (only rendered when ahead of base branch)
       .when(Boolean(commitsSection), el => el.child(commitsSection))
-      // 3. Hierarchical Changes File Tree grouped by Repository
-      .child(
-        v_flex()
-          .id("changes-tree")
-          .flex_1()
-          .min_h(0)
-          .overflow_y_scrollbar()
-          .py(4)
-          .children(treeItems)
-          .when(!this.files.length, e =>
-            e.child(
-              div()
-                .p(8)
-                .text_size(12)
-                .text_color(t.dim)
-                .child(
-                  this.error ||
-                    (this.loading || this.commitLoading
-                      ? "Loading changes…"
-                      : this.selectedCommitId
-                        ? "No file changes in this commit"
-                        : this.root
-                          ? "No uncommitted changes"
-                          : "No folder"),
-                ),
-            ),
-          )
-          .when(this.files.length > 0 && !treeItems.length, e =>
-            e.child(
-              div()
-                .p(8)
-                .text_size(12)
-                .text_color(t.dim)
-                .child(`No changed files matching "${this.filterQuery}"`),
-            ),
-          )
-          .when(this.limited, e =>
-            e.child(
-              div()
-                .p(8)
-                .text_size(11)
-                .text_color(t.dim)
-                .child("Showing first 1,000 changed files"),
-            ),
-          ),
-      )
+      // 3. Virtualized Hierarchical Changes File Tree grouped by Repository
+      .child(this.renderChangesTree(t))
       // 4. Commit Box at the bottom of the sidebar (hidden when viewing a commit or when clean on branch)
       .when(showCommitBox, sidebar =>
         sidebar.child(
@@ -2891,6 +3007,18 @@ export default class IdeChanges extends View {
         this.panelSize = size;
       })
       .on_mouse_move((e, cx) => {
+        if (this.treeScrollbarDrag) {
+          const drag = this.treeScrollbarDrag;
+          const dy = (e.position?.y ?? drag.startY) - drag.startY;
+          const nextScroll = Math.round(
+            Math.max(0, Math.min(drag.maxScroll, drag.startScroll + (dy / drag.trackH) * drag.maxScroll)),
+          );
+          if (nextScroll !== this.treeScroll) {
+            this.treeScroll = nextScroll;
+            cx.notify();
+          }
+          return;
+        }
         if (!this.commitsResizeDrag) return;
         const y = e.position?.y ?? this.commitsResizeDrag.startY;
         const maxAllowedH = Math.min(
@@ -2909,12 +3037,23 @@ export default class IdeChanges extends View {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
-        if (!this.commitsResizeDrag) return;
-        this.commitsResizeDrag = null;
-        try {
-          localStorage.setItem(COMMITS_HEIGHT_KEY, String(this.commitsListHeight));
-        } catch {}
-        cx.notify();
+        let changed = false;
+        if (this.treeScrollbarDrag) {
+          this.treeScrollbarDrag = null;
+          changed = true;
+        }
+        if (this.diffScrollbarDrag) {
+          this.diffScrollbarDrag = false;
+          changed = true;
+        }
+        if (this.commitsResizeDrag) {
+          this.commitsResizeDrag = null;
+          try {
+            localStorage.setItem(COMMITS_HEIGHT_KEY, String(this.commitsListHeight));
+          } catch {}
+          changed = true;
+        }
+        if (changed) cx.notify();
       })
       .on_key_down((e, cx) => {
         const k = (e.key || "").toLowerCase();
